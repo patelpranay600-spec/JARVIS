@@ -1,0 +1,937 @@
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+
+from fastmcp import FastMCP
+import numpy as np
+
+try:
+    from src.voice.tts import _clean_for_speech, synthesize_speech
+except Exception:
+    def _clean_for_speech(text: str) -> str:
+        return text
+
+    def synthesize_speech(text: str, speed_en: float = 1.04):
+        return None
+
+mcp = FastMCP("Jarvis-Animator")
+
+ANIM_DIR = Path.home() / "jarvis_workspace" / "animations"
+ANIM_DIR.mkdir(parents=True, exist_ok=True)
+STAGE_PROFILE_DIR = ANIM_DIR / ".stage_profile"
+MAX_OUTPUT_CHARS = 3000
+STAGE_PORT = 8013
+_STAGE_SPEAKING_UNTIL = 0.0
+
+_BROWSER_PATHS = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+]
+
+_SCENES: dict[str, dict] = {}
+_SCENE_HTML: dict[str, bytes] = {}
+_AUDIO_CACHE: dict[tuple[str, int], bytes] = {}
+_SCENE_ORDER: list[str] = []
+_TTS_LOCK = threading.Lock()
+_SERVER_LOCK = threading.Lock()
+_STAGE_SERVER: ThreadingHTTPServer | None = None
+
+
+def _slug(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", text.strip().lower()).strip("_")
+    return (cleaned[:40] or "concept") + f"_{int(time.time())}"
+
+
+def _clean_latex(raw: str) -> str:
+    """Strip outer math delimiters and repair common JSON-escaped LaTeX prefixes."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = s.replace("\x0c", r"\f").replace("\x08", r"\b")
+    s = re.sub(r"\t(?=(?:ext|imes|heta|au|op|o\b))", r"\\t", s)
+    for left, right in (("$$", "$$"), ("$", "$"), (r"\[", r"\]"), (r"\(", r"\)")):
+        if s.startswith(left) and s.endswith(right) and len(s) > len(left) + len(right):
+            s = s[len(left) : -len(right)].strip()
+            break
+    return s
+
+
+def _spoken_from_step(step: dict) -> str:
+    """Build clean spoken narration for Kokoro from step.narration or heading + caption."""
+    raw = (step.get("narration") or "").strip()
+    if not raw:
+        heading = (step.get("heading") or "").strip()
+        caption = (step.get("caption") or "").strip()
+        raw = f"{heading}. {caption}" if heading and caption else (caption or heading)
+    # Strip any stray LaTeX markup so Kokoro reads smooth English
+    raw = re.sub(r"\$\$(.*?)\$\$", r" \1 ", raw)
+    raw = re.sub(r"\$(.*?)\$", r" \1 ", raw)
+    raw = re.sub(r"\\text\{([^}]*)\}", r"\1", raw)
+    raw = raw.replace(r"\cdot", " dot ").replace(r"\times", " times ").replace(r"\sqrt", " square root of ")
+    raw = re.sub(r"\\[a-zA-Z]+", " ", raw)
+    raw = raw.replace("{", " ").replace("}", " ").replace("_", " ")
+    return _clean_for_speech(re.sub(r"\s+", " ", raw).strip())
+
+
+def _synth_step_wav(scene_id: str, step_idx: int) -> bytes | None:
+    """Synthesize (or fetch cached) 16-bit PCM WAV bytes for a single animation step."""
+    key = (scene_id, step_idx)
+    if key in _AUDIO_CACHE:
+        return _AUDIO_CACHE[key]
+
+    scene = _SCENES.get(scene_id)
+    if not scene:
+        return None
+    steps = scene.get("steps", [])
+    if step_idx < 0 or step_idx >= len(steps):
+        return None
+
+    spoken = _spoken_from_step(steps[step_idx])
+    if not spoken or not re.search(r"[A-Za-z0-9\u0900-\u097F]", spoken):
+        return None
+
+    with _TTS_LOCK:
+        if key in _AUDIO_CACHE:
+            return _AUDIO_CACHE[key]
+        result = synthesize_speech(spoken, speed_en=1.04)
+        if result is None:
+            return None
+        samples, sr = result
+        global _STAGE_SPEAKING_UNTIL
+        duration_sec = len(samples) / float(sr)
+        _STAGE_SPEAKING_UNTIL = max(_STAGE_SPEAKING_UNTIL, time.monotonic() + duration_sec + 0.5)
+        pcm16 = (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm16.tobytes())
+        wav_bytes = buf.getvalue()
+        _AUDIO_CACHE[key] = wav_bytes
+        return wav_bytes
+
+
+
+def _prewarm_scene_audio(scene_id: str, total_steps: int) -> None:
+    for idx in range(total_steps):
+        if scene_id not in _SCENES:
+            break
+        try:
+            _synth_step_wav(scene_id, idx)
+        except Exception:
+            break
+
+
+class _StageHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return  # Keep MCP server logs quiet
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+
+        if path.startswith("/scene/"):
+            scene_id = path[len("/scene/") :].strip("/")
+            body = _SCENE_HTML.get(scene_id)
+            if not body:
+                self.send_error(404, "Scene not found")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/status":
+          payload = json.dumps({"speaking": time.monotonic() < _STAGE_SPEAKING_UNTIL}).encode("utf-8")
+          self.send_response(200)
+          self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(payload)))
+          self.end_headers()
+          self.wfile.write(payload)
+          return
+
+        if path.startswith("/audio/"):
+            m = re.match(r"^/audio/([^/]+)/(\d+)\.wav$", path)
+            if not m:
+                self.send_error(404, "Invalid audio path")
+                return
+            scene_id, step_idx = m.group(1), int(m.group(2))
+            wav_bytes = _synth_step_wav(scene_id, step_idx)
+            if not wav_bytes:
+                self.send_error(503, "TTS unavailable")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(wav_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(wav_bytes)
+            return
+
+        self.send_error(404, "Not found")
+
+
+class _ReusableHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def _ensure_stage_server() -> None:
+    global _STAGE_SERVER
+    with _SERVER_LOCK:
+        if _STAGE_SERVER is not None:
+            return
+        _STAGE_SERVER = _ReusableHTTPServer(("127.0.0.1", STAGE_PORT), _StageHandler)
+        t = threading.Thread(target=_STAGE_SERVER.serve_forever, daemon=True)
+        t.start()
+
+
+def _open_stage_window(target: str | Path) -> str:
+    """Open URL or HTML file in an isolated Chromium app window with autoplay unlocked."""
+    uri = target if isinstance(target, str) and target.startswith(("http://", "https://")) else Path(target).resolve().as_uri()
+    browser = shutil.which("chrome") or shutil.which("msedge")
+    if not browser:
+        for candidate in _BROWSER_PATHS:
+            if Path(candidate).exists():
+                browser = candidate
+                break
+
+    if browser:
+        try:
+            STAGE_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen(
+                [
+                    browser,
+                    f"--app={uri}",
+                    f"--user-data-dir={STAGE_PROFILE_DIR}",
+                    "--autoplay-policy=no-user-gesture-required",
+                    "--window-size=1140,780",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return f"Opened synced animation window via {Path(browser).name}"
+        except Exception:
+            pass
+
+    os.startfile(uri)
+    return "Opened animation in default browser"
+
+
+SCENE_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>JARVIS Visual Tutor — __TITLE__</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css" />
+<script src="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+<style>
+  :root {
+    --bg: #070b14; --panel: #0f172a; --border: #1e293b;
+    --cyan: #38bdf8; --emerald: #34d399; --amber: #fbbf24;
+    --rose: #fb7185; --violet: #a78bfa; --text: #e2e8f0; --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(circle at top, #0f1c34 0%, var(--bg) 65%);
+    color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif;
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    padding: 14px 24px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+    background: rgba(15, 23, 42, 0.85);
+  }
+  header h1 { font-size: 18px; color: var(--cyan); letter-spacing: 0.4px; }
+  header .sub { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .header-right { display: flex; align-items: center; gap: 10px; }
+  .badge {
+    font-size: 12px; padding: 5px 12px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.4);
+    color: var(--cyan); font-weight: 600;
+  }
+  .voice-badge {
+    font-size: 12px; padding: 5px 12px; border-radius: 999px;
+    background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.4);
+    color: var(--emerald); font-weight: 600; display: flex; align-items: center; gap: 6px;
+  }
+  .voice-badge.idle {
+    background: rgba(148, 163, 184, 0.12); border-color: #334155; color: var(--muted);
+  }
+  .pulse-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--emerald);
+    animation: pulse 1s infinite ease-in-out;
+  }
+  .voice-badge.idle .pulse-dot { background: var(--muted); animation: none; }
+  @keyframes pulse { 0%,100% { transform: scale(0.8); opacity: 0.5; } 50% { transform: scale(1.3); opacity: 1; } }
+  main { flex: 1; display: flex; flex-direction: column; padding: 14px 22px; gap: 12px; min-height: 0; }
+  #stage-wrap {
+    flex: 1; background: rgba(10, 15, 28, 0.9); border: 1px solid var(--border);
+    border-radius: 14px; position: relative; overflow: hidden; min-height: 0;
+  }
+  svg { width: 100%; height: 100%; display: block; }
+  #equation-bar {
+    min-height: 48px; padding: 10px 16px; border-radius: 10px;
+    background: rgba(15, 23, 42, 0.9); border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 17px; color: #f8fafc; overflow-x: auto;
+  }
+  #equation-bar .katex-display { margin: 0 !important; }
+  #narration-box {
+    background: var(--panel); border: 1px solid var(--border);
+    border-left: 4px solid var(--cyan); border-radius: 10px;
+    padding: 12px 18px 14px; position: relative; overflow: hidden;
+  }
+  #step-heading { font-size: 15px; font-weight: 700; color: var(--cyan); margin-bottom: 4px; }
+  #step-caption { font-size: 14px; line-height: 1.5; color: var(--text); }
+  #progress-track {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: #1e293b;
+  }
+  #voice-progress {
+    height: 100%; width: 0%; background: linear-gradient(90deg, var(--cyan), var(--emerald));
+    transition: width 0.12s linear;
+  }
+  footer {
+    padding: 10px 24px 14px; display: flex; align-items: center;
+    justify-content: space-between; gap: 12px;
+  }
+  .controls { display: flex; gap: 8px; align-items: center; }
+  button {
+    background: #1e293b; color: var(--text); border: 1px solid #334155;
+    padding: 7px 13px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+  }
+  button:hover { border-color: var(--cyan); color: var(--cyan); }
+  button.primary { background: rgba(56, 189, 248, 0.2); border-color: var(--cyan); color: var(--cyan); }
+  .dots { display: flex; gap: 6px; align-items: center; }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%; background: #334155; cursor: pointer;
+    transition: transform 0.2s, background 0.2s;
+  }
+  .dot.active { background: var(--cyan); transform: scale(1.25); }
+  .hint { font-size: 12px; color: var(--muted); }
+  #unlock-banner {
+    display: none; position: fixed; top: 72px; right: 28px; z-index: 20;
+    background: rgba(251, 191, 36, 0.16); border: 1px solid var(--amber);
+    color: var(--amber); padding: 8px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="title"></h1>
+    <div class="sub" id="subtitle"></div>
+  </div>
+  <div class="header-right">
+    <div class="voice-badge idle" id="voice-badge"><span class="pulse-dot"></span><span id="voice-status">Sync Ready</span></div>
+    <div class="badge" id="step-counter">Step 1 / 1</div>
+  </div>
+</header>
+<div id="unlock-banner">Click to enable JARVIS voice</div>
+<main>
+  <div id="stage-wrap">
+    <svg id="stage" viewBox="0 0 1000 500" preserveAspectRatio="xMidYMid meet">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+        </marker>
+        <marker id="arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+        </marker>
+        <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+          <feGaussianBlur stdDeviation="5" result="blur" />
+          <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+      </defs>
+      <g id="edges-layer"></g>
+      <g id="packets-layer"></g>
+      <g id="nodes-layer"></g>
+    </svg>
+  </div>
+  <div id="equation-bar" style="display:none;"></div>
+  <div id="narration-box">
+    <div id="step-heading"></div>
+    <div id="step-caption"></div>
+    <div id="progress-track"><div id="voice-progress"></div></div>
+  </div>
+</main>
+<footer>
+  <div class="controls">
+    <button id="prev-btn">Prev</button>
+    <button id="play-btn" class="primary">Pause</button>
+    <button id="next-btn">Next</button>
+    <button id="replay-btn">Replay</button>
+    <button id="mute-btn">Voice: ON</button>
+    <button id="speed-btn">1.0x</button>
+  </div>
+  <div class="dots" id="dots"></div>
+  <div class="hint">Space: Play/Pause | Left/Right: Step | M: Mute</div>
+</footer>
+<script>
+const SCENE = __SCENE_JSON__;
+const SCENE_ID = "__SCENE_ID__";
+const PALETTE = {
+  cyan: "#38bdf8", blue: "#60a5fa", green: "#34d399", emerald: "#34d399",
+  amber: "#fbbf24", yellow: "#fbbf24", orange: "#fb923c",
+  red: "#fb7185", rose: "#fb7185", purple: "#a78bfa", violet: "#a78bfa", slate: "#94a3b8"
+};
+const NS = "http://www.w3.org/2000/svg";
+const el = (tag, attrs = {}) => {
+  const n = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  return n;
+};
+
+document.getElementById("title").textContent = SCENE.title || "Concept Walkthrough";
+document.getElementById("subtitle").textContent = SCENE.subtitle || "Interactive Visual Explainer";
+const steps = Array.isArray(SCENE.steps) && SCENE.steps.length ? SCENE.steps : [{ heading: "Overview", caption: "No steps provided.", nodes: [], edges: [] }];
+
+let idx = 0;
+let playing = true;
+let muted = false;
+let timer = null;
+let renderToken = 0;
+const speeds = [0.9, 1.0, 1.2];
+let speedIdx = 1;
+
+const player = new Audio();
+const voiceBadge = document.getElementById("voice-badge");
+const voiceStatus = document.getElementById("voice-status");
+const progressBar = document.getElementById("voice-progress");
+const unlockBanner = document.getElementById("unlock-banner");
+
+const dotsEl = document.getElementById("dots");
+steps.forEach((_, i) => {
+  const d = document.createElement("div");
+  d.className = "dot";
+  d.onclick = () => { playing = true; syncPlayBtn(); renderStep(i); };
+  dotsEl.appendChild(d);
+});
+
+function setVoiceBadge(text, active) {
+  voiceStatus.textContent = text;
+  voiceBadge.classList.toggle("idle", !active);
+}
+
+function syncPlayBtn() {
+  document.getElementById("play-btn").textContent = playing ? "Pause" : "Play";
+}
+
+function stopAudio() {
+  clearTimeout(timer);
+  player.pause();
+  player.onended = null;
+  player.onerror = null;
+  player.ontimeupdate = null;
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+  progressBar.style.width = "0%";
+}
+
+function mapCoord(val, minOut, span, fallback) {
+  const n = Number(val);
+  if (Number.isFinite(n)) return minOut + (Math.max(0, Math.min(100, n)) / 100) * span;
+  return fallback;
+}
+
+function stripMathDelimiters(raw) {
+  let s = (raw || "").trim();
+  const pairs = [["$$", "$$"], ["$", "$"], ["\\[", "\\]"], ["\\(", "\\)"]];
+  for (const [l, r] of pairs) {
+    if (s.startsWith(l) && s.endsWith(r) && s.length > l.length + r.length) {
+      return s.slice(l.length, s.length - r.length).trim();
+    }
+  }
+  return s;
+}
+
+function scheduleAutoAdvance(step, token, delayMs) {
+  clearTimeout(timer);
+  if (!playing || idx >= steps.length - 1) return;
+  timer = setTimeout(() => {
+    if (playing && token === renderToken) renderStep(idx + 1);
+  }, delayMs);
+}
+
+function speakStep(step, stepIdx, token) {
+  stopAudio();
+  unlockBanner.style.display = "none";
+
+  if (muted) {
+    setVoiceBadge("Muted", false);
+    scheduleAutoAdvance(step, token, Math.max(2500, Number(step.duration_ms || 5500)));
+    return;
+  }
+
+  if (!playing) {
+    setVoiceBadge("Paused", false);
+    return;
+  }
+
+  setVoiceBadge("Synthesizing...", true);
+  player.src = `/audio/${encodeURIComponent(SCENE_ID)}/${stepIdx}.wav`;
+  player.playbackRate = speeds[speedIdx];
+
+  player.onplay = () => {
+    if (token !== renderToken) return;
+    setVoiceBadge("JARVIS Speaking", true);
+  };
+
+  player.ontimeupdate = () => {
+    if (token !== renderToken || !player.duration) return;
+    const pct = Math.min(100, (player.currentTime / player.duration) * 100);
+    progressBar.style.width = pct.toFixed(1) + "%";
+  };
+
+  player.onended = () => {
+    if (token !== renderToken) return;
+    progressBar.style.width = "100%";
+    if (idx < steps.length - 1) {
+      setVoiceBadge("Next step...", false);
+      scheduleAutoAdvance(step, token, 650);
+    } else {
+      setVoiceBadge("Walkthrough Complete", false);
+      playing = false;
+      syncPlayBtn();
+    }
+  };
+
+  player.onerror = () => {
+    if (token !== renderToken) return;
+    // Fallback to browser speechSynthesis if local Kokoro endpoint is unavailable
+    if (window.speechSynthesis && (step.narration || step.caption)) {
+      const u = new SpeechSynthesisUtterance(step.narration || `${step.heading}. ${step.caption}`);
+      u.rate = speeds[speedIdx];
+      u.onstart = () => setVoiceBadge("Browser Voice", true);
+      u.onend = () => {
+        if (token !== renderToken) return;
+        progressBar.style.width = "100%";
+        if (idx < steps.length - 1) scheduleAutoAdvance(step, token, 650);
+        else { setVoiceBadge("Walkthrough Complete", false); playing = false; syncPlayBtn(); }
+      };
+      window.speechSynthesis.speak(u);
+    } else {
+      setVoiceBadge("Timer Mode", false);
+      scheduleAutoAdvance(step, token, Math.max(3000, Number(step.duration_ms || 5500)));
+    }
+  };
+
+  const p = player.play();
+  if (p && typeof p.catch === "function") {
+    p.catch(() => {
+      if (token !== renderToken) return;
+      setVoiceBadge("Click to Play Voice", false);
+      unlockBanner.style.display = "block";
+    });
+  }
+}
+
+function renderStep(i) {
+  renderToken += 1;
+  const myToken = renderToken;
+  stopAudio();
+
+  idx = (i + steps.length) % steps.length;
+  const step = steps[idx];
+
+  document.getElementById("step-counter").textContent = `Step ${idx + 1} / ${steps.length}`;
+  document.getElementById("step-heading").textContent = step.heading || `Step ${idx + 1}`;
+  document.getElementById("step-caption").textContent = step.caption || "";
+  [...dotsEl.children].forEach((d, k) => d.classList.toggle("active", k === idx));
+
+  const eqBar = document.getElementById("equation-bar");
+  const cleanEq = stripMathDelimiters(step.latex || "");
+  if (cleanEq) {
+    eqBar.style.display = "flex";
+    if (window.katex) {
+      katex.render(cleanEq, eqBar, { displayMode: true, throwOnError: false });
+    } else {
+      eqBar.textContent = cleanEq;
+    }
+  } else {
+    eqBar.style.display = "none";
+  }
+
+  const edgesLayer = document.getElementById("edges-layer");
+  const packetsLayer = document.getElementById("packets-layer");
+  const nodesLayer = document.getElementById("nodes-layer");
+  edgesLayer.innerHTML = ""; packetsLayer.innerHTML = ""; nodesLayer.innerHTML = "";
+
+  const nodes = step.nodes || [];
+  const edges = step.edges || [];
+  const highlights = new Set(step.highlights || []);
+  const posMap = {};
+
+  nodes.forEach((node, nIdx) => {
+    const autoX = nodes.length > 1 ? 120 + (nIdx / (nodes.length - 1)) * 760 : 500;
+    const x = mapCoord(node.x, 100, 800, autoX);
+    const y = mapCoord(node.y, 85, 330, 250);
+    posMap[node.id] = { x, y, node };
+  });
+
+  edges.forEach((edge, eIdx) => {
+    const a = posMap[edge.from], b = posMap[edge.to];
+    if (!a || !b) return;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const pad = 54;
+    const x1 = a.x + (dx / dist) * Math.min(pad, dist * 0.3);
+    const y1 = a.y + (dy / dist) * Math.min(pad, dist * 0.3);
+    const x2 = b.x - (dx / dist) * Math.min(pad, dist * 0.3);
+    const y2 = b.y - (dy / dist) * Math.min(pad, dist * 0.3);
+
+    const active = Boolean(edge.packet || highlights.has(edge.from) || highlights.has(edge.to));
+    const line = el("line", {
+      x1, y1, x2, y2,
+      stroke: active ? "#38bdf8" : "#64748b",
+      "stroke-width": active ? 3 : 2,
+      "marker-end": active ? "url(#arrow-active)" : "url(#arrow)",
+      opacity: 0
+    });
+    edgesLayer.appendChild(line);
+
+    if (edge.label) {
+      const lbl = el("text", {
+        x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 10,
+        "text-anchor": "middle", fill: "#cbd5e1", "font-size": 12, "font-weight": 600, opacity: 0
+      });
+      lbl.textContent = edge.label;
+      edgesLayer.appendChild(lbl);
+      if (window.gsap) gsap.to(lbl, { opacity: 1, duration: 0.45, delay: 0.25 + eIdx * 0.08 });
+      else lbl.setAttribute("opacity", 1);
+    }
+
+    if (window.gsap) gsap.to(line, { opacity: 0.95, duration: 0.45, delay: 0.2 + eIdx * 0.08 });
+    else line.setAttribute("opacity", 0.95);
+
+    if (edge.packet !== false && active) {
+      const pkt = el("circle", { cx: x1, cy: y1, r: 5.5, fill: "#fbbf24", filter: "url(#glow)" });
+      packetsLayer.appendChild(pkt);
+      if (window.gsap) {
+        gsap.to(pkt, {
+          attr: { cx: x2, cy: y2 }, duration: 1.5, delay: 0.35 + eIdx * 0.12,
+          repeat: -1, ease: "power1.inOut"
+        });
+      }
+    }
+  });
+
+  nodes.forEach((node, nIdx) => {
+    const { x, y } = posMap[node.id];
+    const color = PALETTE[(node.color || "cyan").toLowerCase()] || node.color || "#38bdf8";
+    const isHi = highlights.has(node.id);
+    const g = el("g", { transform: `translate(${x}, ${y})`, opacity: 0 });
+    const shape = (node.shape || "rect").toLowerCase();
+    const hasSub = Boolean(node.sublabel && node.sublabel.trim());
+
+    if (shape === "circle") {
+      g.appendChild(el("circle", {
+        r: hasSub ? 54 : 44, fill: "#0f172a", stroke: color,
+        "stroke-width": isHi ? 3.5 : 2, filter: isHi ? "url(#glow)" : ""
+      }));
+    } else {
+      const w = Math.max(135, Math.min(230, (node.label || "").length * 9 + 38));
+      const h = hasSub ? 66 : 46;
+      g.appendChild(el("rect", {
+        x: -w / 2, y: -h / 2, width: w, height: h,
+        rx: shape === "pill" ? h / 2 : 10,
+        fill: "#0f172a", stroke: color,
+        "stroke-width": isHi ? 3.5 : 2, filter: isHi ? "url(#glow)" : ""
+      }));
+    }
+
+    const txt = el("text", {
+      x: 0, y: hasSub ? -8 : 5, "text-anchor": "middle",
+      fill: "#f8fafc", "font-size": 14, "font-weight": 700
+    });
+    txt.textContent = node.label || node.id;
+    g.appendChild(txt);
+
+    if (hasSub) {
+      const rawSub = node.sublabel.trim();
+      const looksLikeMath = /[$\\\\^_]/.test(rawSub);
+      if (looksLikeMath && window.katex) {
+        const fo = el("foreignObject", { x: -85, y: 2, width: 170, height: 28 });
+        const div = document.createElement("div");
+        div.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
+        div.style.cssText =
+          "width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:12px;";
+        katex.render(stripMathDelimiters(rawSub), div, { displayMode: false, throwOnError: false });
+        fo.appendChild(div);
+        g.appendChild(fo);
+      } else {
+        const sub = el("text", {
+          x: 0, y: 18, "text-anchor": "middle", fill: "#94a3b8", "font-size": 11
+        });
+        sub.textContent = rawSub;
+        g.appendChild(sub);
+      }
+    }
+
+    nodesLayer.appendChild(g);
+    if (window.gsap) {
+      gsap.fromTo(g, { opacity: 0, scale: 0.85, transformOrigin: "center" },
+        { opacity: 1, scale: isHi ? 1.06 : 1, duration: 0.45, delay: nIdx * 0.07, ease: "back.out(1.4)" });
+    } else {
+      g.setAttribute("opacity", 1);
+    }
+  });
+
+  if (window.gsap) gsap.globalTimeline.paused(!playing);
+  speakStep(step, idx, myToken);
+}
+
+unlockBanner.onclick = () => {
+  unlockBanner.style.display = "none";
+  player.play().catch(() => {});
+};
+
+document.getElementById("prev-btn").onclick = () => { playing = true; syncPlayBtn(); renderStep(idx - 1); };
+document.getElementById("next-btn").onclick = () => { playing = true; syncPlayBtn(); renderStep(idx + 1); };
+document.getElementById("replay-btn").onclick = () => { playing = true; syncPlayBtn(); renderStep(0); };
+
+document.getElementById("play-btn").onclick = () => {
+  playing = !playing;
+  syncPlayBtn();
+  if (window.gsap) gsap.globalTimeline.paused(!playing);
+  if (playing) {
+    if (player.src && !player.ended && player.currentTime > 0 && !muted) {
+      player.play().catch(() => renderStep(idx));
+      setVoiceBadge("JARVIS Speaking", true);
+    } else {
+      renderStep(idx === steps.length - 1 && player.ended ? 0 : idx);
+    }
+  } else {
+    clearTimeout(timer);
+    player.pause();
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    setVoiceBadge("Paused", false);
+  }
+};
+
+document.getElementById("mute-btn").onclick = () => {
+  muted = !muted;
+  document.getElementById("mute-btn").textContent = muted ? "Voice: OFF" : "Voice: ON";
+  renderStep(idx);
+};
+
+document.getElementById("speed-btn").onclick = () => {
+  speedIdx = (speedIdx + 1) % speeds.length;
+  const spd = speeds[speedIdx];
+  document.getElementById("speed-btn").textContent = spd.toFixed(1) + "x";
+  player.playbackRate = spd;
+};
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space") { e.preventDefault(); document.getElementById("play-btn").click(); }
+  if (e.code === "ArrowRight") document.getElementById("next-btn").click();
+  if (e.code === "ArrowLeft") document.getElementById("prev-btn").click();
+  if (e.key === "m" || e.key === "M") document.getElementById("mute-btn").click();
+});
+
+renderStep(0);
+</script>
+</body>
+</html>
+"""
+
+
+def _normalize_steps(raw_steps: list[dict]) -> list[dict]:
+    """Normalize minor key variations from local models (e.g. source/target, formula/latex)."""
+    normalized = []
+    for idx, step in enumerate(raw_steps):
+        if not isinstance(step, dict):
+            continue
+        raw_nodes = step.get("nodes") or []
+        nodes = []
+        for n_idx, n in enumerate(raw_nodes):
+            if not isinstance(n, dict):
+                continue
+            nodes.append({
+                "id": str(n.get("id") or f"n{n_idx}"),
+                "label": str(n.get("label") or n.get("name") or n.get("id") or f"Node {n_idx + 1}"),
+                "sublabel": str(n.get("sublabel") or n.get("detail") or ""),
+                "x": n.get("x"),
+                "y": n.get("y"),
+                "color": str(n.get("color") or "cyan"),
+                "shape": str(n.get("shape") or "rect"),
+            })
+
+        raw_edges = step.get("edges") or []
+        edges = []
+        for e in raw_edges:
+            if not isinstance(e, dict):
+                continue
+            src = e.get("from") or e.get("source")
+            dst = e.get("to") or e.get("target")
+            if src and dst:
+                edges.append({
+                    "from": str(src),
+                    "to": str(dst),
+                    "label": str(e.get("label") or ""),
+                    "packet": bool(e.get("packet", True)),
+                })
+
+        normalized.append({
+            "heading": str(step.get("heading") or step.get("title") or f"Step {idx + 1}"),
+            "caption": str(step.get("caption") or step.get("description") or step.get("text") or ""),
+            "narration": str(step.get("narration") or step.get("voice") or step.get("speech") or ""),
+            "latex": _clean_latex(str(step.get("latex") or step.get("formula") or step.get("equation") or "")),
+            "nodes": nodes,
+            "edges": edges,
+            "highlights": [str(h) for h in (step.get("highlights") or [])],
+            "duration_ms": int(step.get("duration_ms") or 5500),
+        })
+    return normalized
+
+
+@mcp.tool()
+def animate_concept_scene(
+    title: str,
+    steps: list[dict],
+    subtitle: str = "",
+) -> str:
+    """[TIER 0] Compile a structured storyboard into a voice-synchronized GSAP + KaTeX animation and launch it on screen.
+
+    Args:
+        title: Concept title (e.g. "Scaled Dot-Product Attention").
+        subtitle: Short subtitle explaining the topic.
+        steps: List of 3 to 5 step objects. Each step supports:
+            - heading (str): Step title
+            - caption (str): 1-2 sentence on-screen explanation
+            - narration (str, optional): Natural spoken English for JARVIS to say during this step (pronounce math in words)
+            - latex (str, optional): Pure KaTeX equation WITHOUT $ delimiters
+            - nodes (list[dict]): [{"id": "q", "label": "Query (Q)", "sublabel": "d_k", "x": 20, "y": 30, "color": "cyan", "shape": "rect"}]
+            - edges (list[dict]): [{"from": "q", "to": "dot", "label": "matmul", "packet": True}]
+            - highlights (list[str], optional): Node IDs to highlight in this step
+    """
+    clean_steps = _normalize_steps(steps)
+    if not clean_steps:
+        return "FAILED: 'steps' must be a non-empty list of step objects."
+
+    scene_id = _slug(title)
+    scene = {
+        "title": title.strip() or "Concept Animation",
+        "subtitle": subtitle.strip() or "Voice-Synced Interactive Walkthrough",
+        "steps": clean_steps,
+    }
+
+    safe_json = json.dumps(scene).replace("</", "<\\/")
+    page_html = (
+        SCENE_HTML_TEMPLATE
+        .replace("__TITLE__", html.escape(scene["title"]))
+        .replace("__SCENE_JSON__", safe_json)
+        .replace("__SCENE_ID__", scene_id)
+    )
+
+    # Save HTML copy to disk and register in the local synced stage server
+    out_path = ANIM_DIR / f"{scene_id}.html"
+    out_path.write_text(page_html, encoding="utf-8")
+
+    _SCENES[scene_id] = scene
+    _SCENE_HTML[scene_id] = page_html.encode("utf-8")
+    _SCENE_ORDER.append(scene_id)
+    while len(_SCENE_ORDER) > 5:
+        old_id = _SCENE_ORDER.pop(0)
+        _SCENES.pop(old_id, None)
+        _SCENE_HTML.pop(old_id, None)
+        for k in [k for k in _AUDIO_CACHE if k[0] == old_id]:
+            _AUDIO_CACHE.pop(k, None)
+
+    _ensure_stage_server()
+    threading.Thread(
+        target=_prewarm_scene_audio,
+        args=(scene_id, len(clean_steps)),
+        daemon=True,
+    ).start()
+
+    stage_url = f"http://127.0.0.1:{STAGE_PORT}/scene/{scene_id}"
+    launch_msg = _open_stage_window(stage_url)
+
+    step_summary = " | ".join(
+        f"Step {i + 1}: {s['heading']}" for i, s in enumerate(clean_steps[:8])
+    )
+    return (
+        f"SUCCESS: {launch_msg} ({stage_url}). "
+        f"Loaded {len(clean_steps)} voice-synced steps ({step_summary}). "
+        f"IMPORTANT: Synchronized Kokoro voice narration is now playing directly inside the animation window. "
+        f"Reply with ONLY a brief 1-sentence confirmation (do NOT repeat the step-by-step explanation)."
+    )
+
+
+@mcp.tool()
+def animate_custom_visual(title: str, body_html: str, script_js: str) -> str:
+    """[TIER 0] Render a custom HTML5 Canvas/SVG animation with GSAP and KaTeX loaded, and open it on screen."""
+    out_path = ANIM_DIR / f"{_slug(title)}.html"
+    doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8" />
+<title>JARVIS Visual — {html.escape(title)}</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css" />
+<script src="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+<style>
+  body {{ margin:0; background:#070b14; color:#e2e8f0; font-family:'Segoe UI',system-ui,sans-serif; padding:18px; }}
+  h2 {{ color:#38bdf8; margin:0 0 12px; }}
+  canvas, svg {{ background:#0f172a; border:1px solid #1e293b; border-radius:12px; max-width:100%; }}
+</style></head><body>
+<h2>{html.escape(title)}</h2>
+{body_html}
+<script>
+{script_js}
+</script>
+</body></html>"""
+    out_path.write_text(doc, encoding="utf-8")
+    launch_msg = _open_stage_window(out_path)
+    return f"SUCCESS: {launch_msg}. Saved custom visual to {out_path}."
+
+
+@mcp.tool()
+def animate_manim(script_code: str, scene_class: str = "ConceptScene", quality: str = "l") -> str:
+    """[TIER 1 - REQUIRES APPROVAL] Render a 3Blue1Brown-style Manim Python Scene to MP4 (quality: 'l'=480p fast, 'm'=720p) and play it on screen."""
+    q = quality if quality in {"l", "m", "h"} else "l"
+    script_path = ANIM_DIR / f"{_slug(scene_class)}.py"
+    script_path.write_text(script_code, encoding="utf-8")
+    media_dir = ANIM_DIR / "manim_media"
+
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "manim", f"-q{q}", "--media_dir", str(media_dir), str(script_path), scene_class],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except subprocess.TimeoutExpired:
+        return "FAILED: Manim render timed out after 90s. Simplify the scene or use animate_concept_scene."
+    except Exception as exc:
+        return f"FAILED: Could not invoke Manim ({exc}). Install with 'uv add manim' and ensure FFmpeg is installed."
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout)[-MAX_OUTPUT_CHARS:]
+        return f"FAILED: Manim exited with code {proc.returncode}:\n{err}"
+
+    videos = sorted(media_dir.rglob(f"{scene_class}.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not videos:
+        return "FAILED: Manim finished but no MP4 output was found."
+
+    os.startfile(str(videos[0]))
+    return f"SUCCESS: Rendered and opened Manim animation: {videos[0]}"
+
+
+if __name__ == "__main__":
+    mcp.run(transport="http", host="127.0.0.1", port=8012)

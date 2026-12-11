@@ -28,6 +28,7 @@ TASKS_FILE = Path.home() / "jarvis_notes" / "tasks.md"
 TASK_LINE_RE = re.compile(r"^- \[([ xX])\] \[(\d+)\] (.+)$")
 
 
+
 async def handle_slash_command(
     raw: str,
     graph,
@@ -53,6 +54,7 @@ async def handle_slash_command(
                 "/tasks [open|done|all] View tasks from ~/jarvis_notes/tasks.md\n"
                 "/forget <id>           Soft-delete a semantic memory by ID\n"
                 "/tools                 List all loaded MCP tools and their approval tiers\n"
+                "/autopilot [on|off]    Enable or disable automatic Tier 1 desktop-tool approval\n"
                 "/new [name]            Start or switch to a fresh conversation thread\n"
                 "exit | quit            Shut down JARVIS",
                 title="[bold magenta]Commands[/bold magenta]",
@@ -127,6 +129,7 @@ async def handle_slash_command(
                 f"[bold green]Committed {facts_count} semantic fact(s) and {ep_text} to pgvector.[/bold green]"
             )
         return current_thread, current_mode
+    
 
     if cmd == "/brief":
         with console.status("[bold green]Generating daily brief...[/bold green]"):
@@ -246,7 +249,11 @@ async def handle_slash_command(
 
 
 async def run_turn(
-    graph, user_input: dict | Command, config: dict, mode: str = "exec"
+    graph,
+    user_input: dict | Command,
+    config: dict,
+    mode: str = "exec",
+    desktop_autopilot: bool = False,
 ):
     """Stream tokens live via astream_events and handle Tier 1 approval interrupts."""
     current_input = user_input
@@ -322,13 +329,22 @@ async def run_turn(
                 border_style="yellow",
             )
         )
+        tool_names = [tc["name"] for tc in payload["tool_calls"]]
+        if desktop_autopilot and all(name.startswith("desktop_") for name in tool_names):
+            console.print(f"[dim]⚡ Autopilot running: {', '.join(tool_names)}[/dim]")
+            current_input = Command(resume="approve")
+            continue
 
-        choice = Prompt.ask(
-            "[bold yellow]Approve execution?[/bold yellow]",
-            choices=["y", "n"],
-            default="n",
-        )
-        current_input = Command(resume="approve" if choice == "y" else "reject")
+        if desktop_autopilot:
+            console.print("[bold green]⚡ Desktop Autopilot approved this tool automatically[/bold green]")
+            current_input = Command(resume="approve")
+        else:
+            choice = Prompt.ask(
+                "[bold yellow]Approve execution?[/bold yellow]",
+                choices=["y", "n"],
+                default="n",
+            )
+            current_input = Command(resume="approve" if choice == "y" else "reject")
 
     if not received_text:
         console.print(
@@ -345,6 +361,7 @@ async def main():
 
     thread_id = "jarvis-main"
     mode = "exec"
+    desktop_autopilot = False
 
     console.print(
         "[dim]Connected to Postgres. Type /help for commands or 'exit' to quit.[/dim]\n"
@@ -366,19 +383,41 @@ async def main():
             if user_text.lower() in {"exit", "quit"}:
                 break
 
+            lowered_text = user_text.lower()
+            if lowered_text in (
+                "/autopilot",
+                "/autopilot on",
+                "jarvis, enable autopilot.",
+                "enable autopilot",
+            ):
+                desktop_autopilot = True
+                console.print(
+                    "[bold green]⚡ Desktop Autopilot ON[/bold green] (desktop_* tools will execute without focus-stealing prompts)"
+                )
+                continue
+            if lowered_text in ("/autopilot off", "disable autopilot"):
+                desktop_autopilot = False
+                console.print(
+                    "[yellow]Desktop Autopilot OFF[/yellow] (Tier 1 prompts restored)"
+                )
+                continue
+
             if user_text.startswith("/"):
                 thread_id, mode = await handle_slash_command(
                     user_text, graph, memory_store, tools, thread_id, mode
                 )
                 continue
 
-            config = {"configurable": {"thread_id": thread_id}}
+            config = {
+                "configurable": {"thread_id": thread_id},
+                "recursion_limit": 15,
+            }
             await run_turn(
                 graph,
                 {"messages": [HumanMessage(content=user_text)], "mode": mode},
                 config,
                 mode=mode,
-            )
+             )
 
             # Background memory extraction in exec mode only to avoid VRAM model-swap thrashing
             if mode == "exec":
