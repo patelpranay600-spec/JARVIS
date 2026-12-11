@@ -5,6 +5,8 @@ import sys
 import time
 from pathlib import Path
 
+from rich.markdown import args
+
 LOG_DIR = Path("logs")
 
 MCP_SERVERS = [
@@ -21,6 +23,8 @@ MCP_SERVERS = [
         "port": 8002,
     },
     {"name": "skills", "module": "src.mcp_servers.skills", "host": "127.0.0.1", "port": 8003},
+    {"name": "github", "module": "src.mcp_servers.github", "host": "127.0.0.1", "port": 8008},
+    {"name": "context7", "module": "src.mcp_servers.context7", "host": "127.0.0.1", "port": 8007},
 ]
 
 BACKGROUND_WORKERS = [
@@ -99,13 +103,16 @@ def main() -> None:
                     sys.exit(1)
 
             # 3. Run the interactive CLI in the foreground
-            subprocess.run([sys.executable, "-m", "src.cli"], check=False)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            for label, proc in reversed(running):
-                print(f"Stopping {label}...")
-                stop_process(proc)
+            # 2. Launch either Voice Loop or Text CLI in the foreground
+            target_module = "src.voice.loop" if args.voice else "src.cli"
+            fg_proc = subprocess.Popen([sys.executable, "-m", target_module])
+            try:
+                while fg_proc.poll() is None:
+                    time.sleep(0.2)
+            except KeyboardInterrupt:
+                print("\nStopping JARVIS...")
+                if fg_proc.poll() is None:
+                    fg_proc.kill()
 
 
 if __name__ == "__main__":

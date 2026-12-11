@@ -31,6 +31,52 @@ SERVER_PATTERNS: dict[str, re.Pattern] = {
         r"git|diff|commit|log|status|branch|pytest|test|tests|powershell|run|workspace)\b",
         re.IGNORECASE,
     ),
+    "notion": re.compile(
+    r"\b(notion|syllabus|tracker|database|wiki|notion page|roadmap|workspace doc)\b",
+    re.IGNORECASE,
+),
+"github": re.compile(
+    r"\b(github|repo|repos|repository|pr|pull request|issue|issues|commit|branch)\b",
+    re.IGNORECASE,
+),
+"context7": re.compile(
+    r"\b(context7|docs|documentation|api reference|syntax|how to use|"
+    r"fastapi|pytorch|langgraph|langchain|nextjs|next\.js|react|supabase|pydantic)\b",
+    re.IGNORECASE,
+),
+"sandbox": re.compile(
+    r"\b(calculate|compute|math|equation|evaluate|sandbox|run python|execute python|"
+    r"simulate|benchmark|parse json|parse csv|verify math|script)\b",
+    re.IGNORECASE,
+),
+"browser": re.compile(
+    r"\b(browser|playwright|open website|open url|navigate|click|fill form|"
+    r"scrape|webpage|web page|screenshot of|visit)\b",
+    re.IGNORECASE,
+),
+"desktop": re.compile(
+    r"\b(open app|launch|close window|switch window|alt tab|mouse|cursor|move mouse|"
+    r"click on|double click|right click|scroll|type|press enter|hotkey|shortcut|"
+    r"desktop|screen controls|notepad|chrome|youtube|calculator)\b",
+    re.IGNORECASE,
+),
+"animator": re.compile(
+    r"\b(animate|animation|visualize|visualise|explain visually|visual explanation|"
+    r"teach me|study doubt|research paper|diagram|flowchart|manim|walkthrough|"
+    r"show me how|on screen animation)\b",
+    re.IGNORECASE,
+),
+"vision": re.compile(
+    r"\b(screen|screenshot|snip|sniping|snipping|box|crop|region|see my screen|"
+    r"look at|ocr|equation on screen|passage|pdf on screen)\b",
+    re.IGNORECASE,
+),
+"animator": re.compile(
+    r"\b(animate|animation|visualize|visualise|explain visually|visual explanation|"
+    r"teach me|study doubt|research paper|diagram|flowchart|manim|walkthrough|"
+    r"show me how|on screen animation|snip|sniping|snipping|box equation|passage)\b",
+    re.IGNORECASE,
+),
 }
 
 DEFAULT_SERVERS = ("workspace", "notes")
