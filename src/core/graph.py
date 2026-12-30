@@ -1,17 +1,17 @@
+from datetime import datetime
 import os
+import re
 from typing import Literal
 
-from langchain_core.messages import SystemMessage, ToolMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_ollama import ChatOllama
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.types import Command, interrupt
-from datetime import datetime
+
 from src.core.router import route_tool_groups
 from src.memory.store import MemoryStore
-import re
-from langchain_core.messages import SystemMessage
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _ASK_ENGLISH_RE = re.compile(
@@ -22,7 +22,21 @@ _ASK_HINDI_RE = re.compile(
     r"\b(in hindi|hindi please|hindi me|hindi mein|reply in hindi|speak hindi)\b|हिं?दी में",
     re.IGNORECASE,
 )
-TODAY_STR = datetime.now().strftime("%B %d, %Y")
+
+# Force-bind creative/3D/animation tools even if src/core/router.py hasn't been updated yet
+_IMAGE_GEN_RE = re.compile(
+    r"\b(pok[eé]mon|dragon|creature|sprite|stable diffusion|generate.{0,24}(image|picture|art)|draw|create an? (image|picture))\b",
+    re.IGNORECASE,
+)
+_HOLO_3D_RE = re.compile(
+    r"\b(3d|hologram|project it|point\s*cloud|glb|mesh|depth map|turn.{0,20}into 3d|image to 3d)\b",
+    re.IGNORECASE,
+)
+_ANIM_RE = re.compile(
+    r"\b(animat\w*|visualiz\w*|visualis\w*|visual tutor|concept scene|manim|snip)\b",
+    re.IGNORECASE,
+)
+
 TIER_1_TOOLS = {
     "write_file",
     "run_powershell",
@@ -45,37 +59,46 @@ TIER_1_TOOLS = {
     "desktop_type",
     "desktop_hotkey",
     "animate_manim",
-    
 }
 
-EXEC_SYSTEM_PROMPT = """You are JARVIS, a local engineering companion on Windows 11.
-You HAVE live local tools—never claim you cannot see the screen, check hardware, or read the clipboard:
+EXEC_SYSTEM_PROMPT_TEMPLATE = """You are JARVIS, a local engineering companion on Windows 11.
+You HAVE live local tools—never claim you cannot see the screen, check hardware, read the clipboard, generate images, or project 3D holograms:
 - To see what is on the user's screen, ALWAYS call `read_screen(monitor=1)`.
 - To check CPU/RAM/GPU/VRAM, call `get_system_stats()`.
 - To read copied text/tracebacks, call `read_clipboard()`.
 - Current date: {TODAY_STR}. Always use the current year and latest search results rather than outdated training dates.
 - When answering in Hindi (Devanagari), keep responses concise (3 to 5 brief bullet points, under 120 words total) so spoken voice synthesis stays fast and never truncates.
 - NEVER say "I'll do X" or "Let me run Y" without actually emitting the tool call in the exact same turn.
-- If a user asks to create a file or run code, call the tool immediately—do not narrate your plan first.
-Default to English unless the user speaks in Hindi or explicitly asks for Hindi.
+- If a user asks to create a file, generate an image, project a 3D hologram, or run code, call the tool immediately—do not narrate your plan first.
+- Default to English unless the user speaks in Hindi or explicitly asks for Hindi.
 - When search_web runs for live prices, news, or dates, include today's date ({TODAY_STR}) in the query and cite only numbers explicitly present in the tool output. Never fall back to memorized historical prices.
 - Before complex multi-step tasks, call `list_skills()` and `load_skill()` if a matching playbook exists.
-- For desktop UI interaction: call desktop_screen_state first to see open windows and exact element coordinates.
-- When calling desktop_hotkey or desktop_type for a specific app (like Chrome or Notepad), always pass window_title (e.g. window_title="Chrome") so it targets the right window.
-- NEVER claim a webpage loaded or an action succeeded unless the tool output's "Window after:" or desktop_screen_state confirms the expected window/page title. If a tool returns FAILED or WARNING, report the exact failure honestly.
-- Prefer desktop_click_label over raw desktop_mouse coordinates whenever clicking a named button, tab, or field.
-- When the user asks to animate, visualize, or visually teach a concept or paper doubt, call animate_concept_scene with 3 to 5 clear steps (nodes placed at x: 10-90, y: 15-85, edges with packet: true for data flow, and latex for formulas).
-- If the user says "explain this on my screen" or points to a research paper open on screen, call vision first to read the screen, then call animate_concept_scene to build an interactive animation for that exact concept.
-- Use animate_custom_visual for animated math plots or physics canvases, and animate_manim only when the user explicitly requests a Manim MP4 video.
-"  - In animate_concept_scene, pass pure KaTeX in the `latex` field WITHOUT `$` or `$$` delimiters (e.g. `\\text{score}_{ij} = q_i \\cdot k_j`)."
-- For animate_concept_scene, include a `narration` field on every step written in clear spoken English (pronounce formulas in words, e.g. "Q times K transpose divided by the square root of d k"), and pure KaTeX in `latex` without `$` delimiters.
-- Once animate_concept_scene returns SUCCESS, reply with only one brief confirmation sentence because the animation window narrates every step aloud automatically.
-- When the user asks to snip or box an equation, diagram, or passage on screen and explain it visually: first call vision_snip_region, wait for the extracted PASSAGE_TEXT and EQUATIONS_LATEX, and then immediately call animate_concept_scene to build a 3-5 step voice-synced visual walkthrough of that exact boxed content.
-- LANGUAGE MATCHING: Automatically reply in the same language the user uses.
-- If the user speaks or writes in Hindi or Hinglish (or asks for a Hindi explanation), reply in natural conversational Hindi written in Devanagari script (हिन्दी). Keep standard technical terms, code identifiers, and tool names in English (e.g., "Python", "Attention", "Chrome", "API").
-- If the user speaks or writes in English, reply in English.
-- When calling animate_concept_scene after a Hindi request, write each step's `caption` and `narration` in natural Devanagari Hindi (keeping pure KaTeX in `latex`) so the animation narrates in Hindi.
-- When the user asks to animate or visually explain a concept, call animate_concept_scene directly with title, subtitle, and steps (a JSON array of 3-5 step objects with heading, caption, latex, nodes at x: 10-90 / y: 15-85, edges, and highlights).
+
+IMAGE GENERATION & 3D HOLOGRAM WORKFLOW:
+- You CAN generate images and interactive 3D holograms directly using your bound tools—NEVER refuse by saying "I cannot generate images" or suggest DALL-E/Midjourney.
+- When the user asks to generate, draw, or create an image of a dragon, creature, Pokemon, or stylized subject, IMMEDIATELY call `generate_pokemon_image(prompt=...)`. If they also ask to project it into 3D right after, set `open_image=False`.
+- When the user asks to project an image as a 3D hologram or convert an image to 3D, IMMEDIATELY call `image_to_3d`.
+  - If you just generated an image in the previous tool call, IMMEDIATELY chain into `image_to_3d(image_path="latest_pokemon", mode="mesh", title=...)` (use `mode="fast"` if the user asks for an instant/fast point cloud or offline scan).
+  - If the user wants to open an existing `.glb`/`.gltf` file on the Three.js stage, call `show_hologram`.
+- Once `image_to_3d` or `show_hologram` returns SUCCESS, reply with a brief confirmation noting that the interactive 3D hologram is live on screen.
+- When the user asks to snip, box, scan, or capture something on screen and turn it into a 3D model or 3D hologram, call `snip_to_3d(mode="mesh")` directly (or `mode="fast"` if they ask for an instant/fast point cloud). Do NOT call `vision_snip_region` for 3D model requests.
+
+DESKTOP & VISUAL TUTOR WORKFLOW:
+- For desktop UI interaction: call `desktop_screen_state` first to see open windows and exact element coordinates.
+- When calling `desktop_hotkey` or `desktop_type` for a specific app (like Chrome or Notepad), always pass `window_title` (e.g. `window_title="Chrome"`).
+- NEVER claim a webpage loaded or an action succeeded unless the tool output confirms it. If a tool returns FAILED or WARNING, report the exact failure honestly.
+- Prefer `desktop_click_label` over raw `desktop_mouse` coordinates whenever clicking a named button, tab, or field.
+- When the user asks to animate, visualize, or visually teach a concept or paper doubt, call `animate_concept_scene` with 3 to 5 clear steps (each step must include `heading`, `caption`, `narration`, `nodes` placed at x: 10-90 / y: 15-85, `edges` with `packet: true`, and pure KaTeX in `latex` WITHOUT `$` or `$$` delimiters).
+- If the user says "explain this on my screen" or points to a research paper open on screen, call vision first to read the screen, then call `animate_concept_scene`.
+- When the user asks to snip or box an equation, diagram, or passage on screen and explain it visually: first call `vision_snip_region`, wait for the extracted PASSAGE_TEXT and EQUATIONS_LATEX, and then immediately call `animate_concept_scene`.
+- Use `animate_custom_visual` for animated math plots or physics canvases, and `animate_manim` only when the user explicitly requests a Manim MP4 video.
+- Once `animate_concept_scene` returns SUCCESS, reply with only one brief confirmation sentence because the animation window narrates every step aloud automatically.
+- When calling `animate_concept_scene` after a Hindi request, write each step's `caption` and `narration` in natural Devanagari Hindi (keeping pure KaTeX in `latex`) so the animation narrates in Hindi.
+
+LANGUAGE MATCHING:
+- Automatically reply in the same language the user uses.
+- If the user speaks or writes in Hindi or Hinglish (or asks for a Hindi explanation), reply in natural conversational Hindi written in Devanagari script (हिन्दी), keeping standard technical terms, code identifiers, and tool names in English.
+- If the user speaks or writes in English (or explicitly asks for English), reply strictly in English.
 Use tools directly and concisely."""
 
 BRAINSTORM_SYSTEM_PROMPT = """You are JARVIS in BRAINSTORM mode—a senior systems architect and thought partner.
@@ -87,12 +110,52 @@ Keep recommendations grounded in the user's known hardware and project constrain
 class JarvisState(MessagesState):
     mode: Literal["exec", "brainstorm"]
 
+
+def _latest_human_text(messages: list) -> str:
+    for msg in reversed(messages):
+        if isinstance(msg, HumanMessage) and isinstance(msg.content, str):
+            return msg.content
+    return ""
+
+
 def _detect_target_language(user_text: str) -> str:
     if _ASK_ENGLISH_RE.search(user_text):
         return "English"
     if _ASK_HINDI_RE.search(user_text) or _DEVANAGARI_RE.search(user_text):
         return "Hindi"
     return "English"
+
+
+def _augment_creative_tools(
+    human_text: str,
+    active_groups: list[str],
+    active_tools: list,
+    tools_by_server: dict[str, list],
+) -> tuple[list[str], list]:
+    """Guarantee vision/3D/animator tools stay bound across multi-step creative chains."""
+    groups = list(active_groups)
+    seen_names = {t.name for t in active_tools}
+    merged_tools = list(active_tools)
+
+    need_image_or_3d = bool(_IMAGE_GEN_RE.search(human_text) or _HOLO_3D_RE.search(human_text))
+    need_anim = bool(_ANIM_RE.search(human_text))
+
+    extra_servers: list[str] = []
+    if need_image_or_3d:
+        extra_servers.extend(["vision", "animator"])
+    elif need_anim:
+        extra_servers.extend(["animator", "vision"])
+
+    for srv in extra_servers:
+        if srv not in groups and tools_by_server.get(srv):
+            groups.append(srv)
+        for tool in tools_by_server.get(srv, []):
+            if tool.name not in seen_names:
+                merged_tools.append(tool)
+                seen_names.add(tool.name)
+
+    return groups, merged_tools
+
 
 def _build_server_configs() -> dict[str, dict]:
     context7_key = os.getenv("CONTEXT7_API_KEY", "").strip()
@@ -138,7 +201,6 @@ async def build_jarvis_graph(checkpointer, memory_store: MemoryStore):
             detail = exc.exceptions[0] if hasattr(exc, "exceptions") else exc
             print(f"[MCP] Skipping '{server_name}' (unavailable): {detail!r}")
 
-
     # 2. Initialize local Ollama models
     base_exec_llm = ChatOllama(
         model="qwen3.5:9b",
@@ -149,11 +211,11 @@ async def build_jarvis_graph(checkpointer, memory_store: MemoryStore):
     )
 
     brainstorm_llm = ChatOllama(
-        model="deepseek-r1:8b",  # Or "qwen3.5:9b" with reasoning=True for zero VRAM swap
+        model="deepseek-r1:8b",
         temperature=0.6,
         num_ctx=8192,
-        num_predict=2048,        # Hard cap so it can never run for 5 minutes
-        repeat_penalty=1.15,     # Breaks verbatim repetition spirals
+        num_predict=2048,
+        repeat_penalty=1.15,
         keep_alive=1800,
     )
 
@@ -164,50 +226,54 @@ async def build_jarvis_graph(checkpointer, memory_store: MemoryStore):
     # 4. Execution Branch (Read/Write + Tools)
     async def agent_node(state: JarvisState):
         last_msg = state["messages"][-1]
+        human_text = _latest_human_text(state["messages"])
+
         memory_block = ""
         if last_msg.type == "human" and isinstance(last_msg.content, str):
             memory_block = await memory_store.retrieve_context(last_msg.content)
 
-        # Keep recent window so old thread history doesn't blow num_ctx=4096
-        recent = state["messages"][-10:]
+        # Keep a bounded window so long threads never overflow num_ctx=8192
+        recent = state["messages"][-12:]
         while recent and recent[0].type == "tool":
             recent = recent[1:]
 
-        # Dynamically bind only the relevant MCP tool groups for this turn
+        # Dynamically bind only the relevant MCP tool groups (+ guaranteed creative/3D/animator routing)
         active_groups, active_tools = route_tool_groups(recent, tools_by_server)
+        active_groups, active_tools = _augment_creative_tools(
+            human_text, active_groups, active_tools, tools_by_server
+        )
         routed_llm = (
             base_exec_llm.bind_tools(active_tools) if active_tools else base_exec_llm
         )
 
+        today_str = datetime.now().strftime("%B %d, %Y")
+        base_prompt = EXEC_SYSTEM_PROMPT_TEMPLATE.replace("{TODAY_STR}", today_str)
         sys_prompt = (
-            f"{EXEC_SYSTEM_PROMPT}\n\n"
+            f"{base_prompt}\n\n"
             f"[Active tool groups: {', '.join(active_groups)}]\n\n"
             f"{memory_block}"
             if memory_block
-            else f"{EXEC_SYSTEM_PROMPT}\n\n[Active tool groups: {', '.join(active_groups)}]"
+            else f"{base_prompt}\n\n[Active tool groups: {', '.join(active_groups)}]"
         )
-        messages = [SystemMessage(content=sys_prompt), *recent]
-        response = await routed_llm.ainvoke(messages)
-        target_lang = _detect_target_language(str(last_msg.content))
 
+        target_lang = _detect_target_language(human_text)
         if target_lang == "English":
             lang_guard = SystemMessage(
                 content=(
-                    "OUTPUT LANGUAGE LOCK: Reply strictly in English using Latin script only. "
-                    "Do not output any Hindi or Devanagari characters, even if earlier messages "
-                    "or web search results contain Hindi."
+                    "OUTPUT LANGUAGE LOCK: Write any text response strictly in English using Latin script only "
+                    "(no Hindi/Devanagari). If a tool is needed to fulfill the user's request, emit the tool call immediately."
                 )
             )
         else:
             lang_guard = SystemMessage(
                 content=(
-                    "OUTPUT LANGUAGE LOCK: Reply strictly in natural Hindi using Devanagari script "
-                    "(concise, under 120 words for voice)."
+                    "OUTPUT LANGUAGE LOCK: Write any text response strictly in natural Hindi using Devanagari script "
+                    "(concise, under 120 words for voice). If a tool is needed, emit the tool call immediately."
                 )
             )
 
-        # Keep EXEC_SYSTEM_PROMPT first, history in the middle, and lang_guard last for recency
-        call_messages = [SystemMessage(content=EXEC_SYSTEM_PROMPT), *state["messages"], lang_guard]
+        # Single clean LLM invocation: system prompt first, bounded recent window, recency language lock last
+        call_messages = [SystemMessage(content=sys_prompt), *recent, lang_guard]
         response = await routed_llm.ainvoke(call_messages)
         return {"messages": [response]}
 
@@ -259,7 +325,6 @@ async def build_jarvis_graph(checkpointer, memory_store: MemoryStore):
                 last_msg.content, semantic_k=5, episodic_k=3
             )
 
-        # Keep only plain human/AI text messages so tool history never corrupts the template
         clean_history = [
             m
             for m in state["messages"]

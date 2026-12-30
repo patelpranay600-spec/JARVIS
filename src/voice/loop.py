@@ -20,6 +20,19 @@ from src.voice.mute_state import is_hard_muted, is_stage_speaking
 from src.voice.stt import listen_and_transcribe
 from src.voice.tts import StreamingSpeaker, speak
 import ctypes
+import subprocess, sys
+import psutil
+from src.utils.hud_state import set_hud_state
+
+def _ensure_hud_running() -> None:
+    for proc in psutil.process_iter(["cmdline"]):
+        cmd = " ".join(proc.info.get("cmdline") or [])
+        if "src.ui.arc_hud" in cmd:
+            return
+    subprocess.Popen(
+        [sys.executable, "-m", "src.ui.arc_hud"],
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    )
 
 
 
@@ -283,9 +296,9 @@ async def main() -> None:
             except KeyboardInterrupt:
                 break
             except Exception as exc:
-                console.print(f"[bold red]⚠ Voice loop error:[/bold red] {exc}")
-                traceback.print_exc()
-                await asyncio.sleep(1.0)
+                
+                console.print(f"[yellow]⚠ Voice loop error: {exc}[/yellow]")
+                await asyncio.sleep(1.5)
     finally:
         stop_event.set()
         await pool.close()

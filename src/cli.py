@@ -22,6 +22,7 @@ from src.core.graph import TIER_1_TOOLS, build_jarvis_graph
 from src.memory.schema import init_memory_schema
 from src.memory.store import MemoryStore
 from src.memory.worker import extract_and_store_memories
+from src.utils.hud_state import set_hud_state
 from src.voice.mute_state import is_hard_muted, is_stage_speaking
 from src.voice.tts import StreamingSpeaker
 
@@ -259,6 +260,7 @@ async def run_turn(
     speak_enabled: bool = True,
 ):
     """Stream tokens live via astream_events, speak via StreamingSpeaker, and handle Tier 1 interrupts."""
+    set_hud_state("thinking", detail="QWEN 3.5")
     current_input = user_input
     panel_title = (
         "[bold magenta]JARVIS [BRAINSTORM][/bold magenta]"
@@ -335,6 +337,7 @@ async def run_turn(
                         live.stop()
                         live = None
                         buffer = ""
+                    set_hud_state("thinking", detail=event.get("name", "TOOL"))
                     console.print(f"[dim]⚙ Running tool: {event['name']}...[/dim]")
 
                 elif kind == "on_tool_end":
@@ -352,6 +355,7 @@ async def run_turn(
                 live.stop()
             if speaker is not None:
                 await asyncio.to_thread(speaker.finish)
+            set_hud_state("listening")
 
         # Check if the graph paused at a Tier 1 interrupt()
         state = await graph.aget_state(config)
@@ -370,6 +374,7 @@ async def run_turn(
         if desktop_autopilot and tool_names and all(name.startswith("desktop_") for name in tool_names):
             console.print(f"[bold green]⚡ Autopilot running:[/bold green] {', '.join(tool_names)}")
             current_input = Command(resume="approve")
+            set_hud_state("thinking", detail="QWEN 3.5")
             continue
 
         choice = Prompt.ask(
@@ -378,6 +383,7 @@ async def run_turn(
             default="n",
         )
         current_input = Command(resume="approve" if choice == "y" else "reject")
+        set_hud_state("thinking", detail="QWEN 3.5")
 
     if not received_text:
         console.print(

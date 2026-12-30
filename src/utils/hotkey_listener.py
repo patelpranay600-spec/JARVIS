@@ -13,21 +13,26 @@ import threading
 import time
 import traceback
 import winsound
-
+from src.voice.mute_state import is_hard_muted, toggle_hard_mute
 from dotenv import load_dotenv
 from fastmcp import Client
 import httpx
+
 from src.voice.mute_state import toggle_hard_mute
 
-MUTE_HOTKEY_SPEC = os.getenv("JARVIS_MUTE_HOTKEY", "alt+shift+m")
-HOTKEY_MUTE_ID = 102
-
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
 
 OLLAMA_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 EXEC_MODEL = os.getenv("JARVIS_EXEC_MODEL", "qwen3.5:9b")
 VISION_MODEL = os.getenv("JARVIS_VISION_MODEL", EXEC_MODEL)
+
 HOTKEY_SPEC = os.getenv("JARVIS_SNIP_HOTKEY", "alt+shift+j")
+MUTE_HOTKEY_SPEC = os.getenv("JARVIS_MUTE_HOTKEY", "alt+shift+m")
+SNIP3D_HOTKEY_SPEC = os.getenv("JARVIS_SNIP3D_HOTKEY", "alt+shift+3")
+SNIP3D_MODE = os.getenv("JARVIS_SNIP3D_MODE", "mesh").strip() or "mesh"
+
+VISION_MCP_URL = "http://127.0.0.1:8006/mcp"
 ANIMATOR_MCP_URL = "http://127.0.0.1:8012/mcp"
 
 SNIP_DIR = Path.home() / "jarvis_workspace" / "snips"
@@ -41,7 +46,10 @@ MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
+
 HOTKEY_ID = 101
+HOTKEY_MUTE_ID = 102
+HOTKEY_SNIP3D_ID = 103
 
 _MOD_MAP = {
     "alt": MOD_ALT,
@@ -81,6 +89,17 @@ STORYBOARD_SCHEMA_PROMPT = (
 )
 
 
+
+def _speak_confirm(text: str) -> None:
+    """Speak a brief status confirmation via Kokoro/Edge TTS unless hard-muted."""
+    if is_hard_muted():
+        return
+    try:
+        from src.voice.tts import speak
+        asyncio.run(speak(text))
+    except Exception as exc:
+        _log(f"Voice confirmation skipped ({exc})")
+
 def _log(msg: str) -> None:
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] [Hotkey] {msg}", flush=True)
@@ -93,10 +112,10 @@ def _beep(freq: int, duration_ms: int) -> None:
         pass
 
 
-def _parse_hotkey(spec: str) -> tuple[int, int]:
+def _parse_hotkey(spec: str, fallback_key: str = "J") -> tuple[int, int]:
     parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
     if len(parts) < 2:
-        return (MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, ord("J"))
+        return (MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, ord(fallback_key.upper()))
 
     mods = MOD_NOREPEAT
     key_token = parts[-1]
@@ -109,8 +128,15 @@ def _parse_hotkey(spec: str) -> tuple[int, int]:
         f_num = int(key_token[1:])
         vk = 0x70 + max(0, min(f_num - 1, 11))
     else:
-        vk = ord("J")
+        vk = ord(fallback_key.upper())
     return mods, vk
+
+
+def _extract_mcp_text(result) -> str:
+    if getattr(result, "data", None) is not None:
+        return str(result.data)
+    chunks = [getattr(c, "text", str(c)) for c in getattr(result, "content", [])]
+    return "\n".join(chunks).strip()
 
 
 def _parse_storyboard_json(raw: str) -> dict:
@@ -223,7 +249,7 @@ async def _process_snip_and_animate(snip_path: Path) -> None:
         raise RuntimeError(f"Storyboard JSON had no 'steps': {str(storyboard)[:300]}")
 
     _log(f"Storyboard ready in {time.perf_counter() - t0:.1f}s ({len(steps)} steps). Launching stage...")
-    async with Client(ANIMATOR_MCP_URL) as client:
+    async with Client(ANIMATOR_MCP_URL, timeout=60.0) as client:
         result = await client.call_tool(
             "animate_concept_scene",
             {
@@ -231,27 +257,37 @@ async def _process_snip_and_animate(snip_path: Path) -> None:
                 "subtitle": str(storyboard.get("subtitle") or "Voice-Synced Paper Explainer"),
                 "steps": steps,
             },
+            timeout=60.0,
         )
 
-    if getattr(result, "data", None) is not None:
-        _log(str(result.data))
-    else:
-        chunks = [getattr(c, "text", str(c)) for c in getattr(result, "content", [])]
-        _log("\n".join(chunks) or "Animation launched.")
-
+    _log(_extract_mcp_text(result) or "Animation launched.")
     _beep(1046, 80)
     _beep(1318, 90)
 
 
+async def _call_snip_to_3d_mcp(mode: str) -> str:
+    """Invoke the warm Vision MCP server (8006) so Depth Anything V2 stays cached in RAM."""
+    async with Client(VISION_MCP_URL, timeout=240.0) as client:
+        result = await client.call_tool(
+            "snip_to_3d",
+            {
+                "mode": mode,
+                "title": "Snip-to-3D Hologram",
+            },
+            timeout=240.0,
+        )
+    return _extract_mcp_text(result)
+
+
 def _dispatch_pipeline() -> None:
     if not _PIPELINE_LOCK.acquire(blocking=False):
-        _log("Snip-and-explain is already running; ignoring duplicate press.")
+        _log("Another snip pipeline is already running; ignoring duplicate press.")
         return
 
     _beep(880, 75)
     try:
         snip_path = SNIP_DIR / f"snip_{int(time.time())}.png"
-        _log("Launching snipping overlay...")
+        _log("Launching snipping overlay (Visual Tutor)...")
         proc = subprocess.run(
             [sys.executable, "-m", "src.utils.snip_overlay", str(snip_path)],
             capture_output=True,
@@ -271,7 +307,48 @@ def _dispatch_pipeline() -> None:
         _log(f"Saved snip to {snip_path}")
         asyncio.run(_process_snip_and_animate(snip_path))
     except Exception:
-        _log("Pipeline error:\n" + traceback.format_exc())
+        _log("Visual Tutor pipeline error:\n" + traceback.format_exc())
+        _beep(320, 220)
+    finally:
+        _PIPELINE_LOCK.release()
+
+def _dispatch_snip_to_3d() -> None:
+    if not _PIPELINE_LOCK.acquire(blocking=False):
+        _log("Another snip pipeline is already running; ignoring duplicate press.")
+        return
+
+    _beep(1046, 80)
+    try:
+        mode = os.getenv("JARVIS_SNIP3D_MODE", SNIP3D_MODE).strip() or "mesh"
+        _log(f"Launching Snip-to-3D pipeline (mode={mode})...")
+        try:
+            output = asyncio.run(_call_snip_to_3d_mcp(mode))
+        except Exception as mcp_exc:
+            _log(f"Vision MCP unavailable ({mcp_exc}); falling back to local src.utils.snip_to_3d...")
+            proc = subprocess.run(
+                [sys.executable, "-m", "src.utils.snip_to_3d", mode],
+                cwd=str(PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+            output = (proc.stdout or proc.stderr or "").strip()
+
+        _log(output or "Snip-to-3D finished.")
+        if output.startswith("SUCCESS"):
+            _beep(1046, 75)
+            _beep(1318, 95)
+            _speak_confirm("3D hologram projection is online, sir.")
+        elif output.startswith("PARTIAL SUCCESS"):
+            _beep(1046, 75)
+            _beep(1318, 95)
+            _speak_confirm("Cloud mesh was busy, so I projected an instant local 3D depth hologram.")
+        elif not output.startswith("CANCELLED"):
+            _beep(320, 220)
+            _speak_confirm("Hologram projection failed. Check the hotkey log for details.")
+    except Exception:
+        _log("Snip-to-3D pipeline error:\n" + traceback.format_exc())
         _beep(320, 220)
     finally:
         _PIPELINE_LOCK.release()
@@ -285,16 +362,10 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    user32 = ctypes.windll.user32
-    mods, vk = _parse_hotkey(HOTKEY_SPEC)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
 
-    mute_mods, mute_vk = _parse_hotkey(MUTE_HOTKEY_SPEC)
-    mute_registered = bool(user32.RegisterHotKey(None, HOTKEY_MUTE_ID, mute_mods, mute_vk))
-    if mute_registered:
-        _log(f"Listening globally for {MUTE_HOTKEY_SPEC.upper()} (Toggle Voice Mute).")
-    else:
-        _log(f"WARNING: Could not register {MUTE_HOTKEY_SPEC.upper()} (Win32 error {ctypes.get_last_error()}).")
-
+    # 1. Register Visual Tutor snip hotkey (Alt+Shift+J)
+    mods, vk = _parse_hotkey(HOTKEY_SPEC, fallback_key="J")
     if not user32.RegisterHotKey(None, HOTKEY_ID, mods, vk):
         err = ctypes.get_last_error()
         _log(
@@ -302,18 +373,37 @@ def main() -> None:
             "Set JARVIS_SNIP_HOTKEY in .env (e.g. ctrl+alt+j)."
         )
         return
-
     _log(f"Listening globally for {HOTKEY_SPEC.upper()} (Snip -> Voice-Synced Visual Tutor).")
+
+    # 2. Register Hard Mute hotkey (Alt+Shift+M)
+    mute_mods, mute_vk = _parse_hotkey(MUTE_HOTKEY_SPEC, fallback_key="M")
+    mute_registered = bool(user32.RegisterHotKey(None, HOTKEY_MUTE_ID, mute_mods, mute_vk))
+    if mute_registered:
+        _log(f"Listening globally for {MUTE_HOTKEY_SPEC.upper()} (Toggle Voice Mute).")
+    else:
+        _log(f"WARNING: Could not register {MUTE_HOTKEY_SPEC.upper()} (Win32 error {ctypes.get_last_error()}).")
+
+    # 3. Register Snip-to-3D Hologram hotkey (Alt+Shift+3)
+    snip3d_mods, snip3d_vk = _parse_hotkey(SNIP3D_HOTKEY_SPEC, fallback_key="3")
+    snip3d_registered = bool(user32.RegisterHotKey(None, HOTKEY_SNIP3D_ID, snip3d_mods, snip3d_vk))
+    if snip3d_registered:
+        _log(f"Listening globally for {SNIP3D_HOTKEY_SPEC.upper()} (Snip -> 3D Hologram [{SNIP3D_MODE}]).")
+    else:
+        _log(f"WARNING: Could not register {SNIP3D_HOTKEY_SPEC.upper()} (Win32 error {ctypes.get_last_error()}).")
+
     msg = wintypes.MSG()
 
     try:
         while not _STOP_EVENT.is_set():
             while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
-                if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                if msg.message != WM_HOTKEY:
+                    continue
+
+                if msg.wParam == HOTKEY_ID:
                     _log(f"Triggered {HOTKEY_SPEC.upper()}!")
                     threading.Thread(target=_dispatch_pipeline, daemon=True).start()
 
-                elif msg.message == WM_HOTKEY and msg.wParam == HOTKEY_MUTE_ID:
+                elif msg.wParam == HOTKEY_MUTE_ID:
                     muted = toggle_hard_mute()
                     _log(f"Voice {'MUTED' if muted else 'UNMUTED'} via {MUTE_HOTKEY_SPEC.upper()}.")
                     if muted:
@@ -322,12 +412,19 @@ def main() -> None:
                     else:
                         _beep(523, 80)
                         _beep(784, 110)
+
+                elif msg.wParam == HOTKEY_SNIP3D_ID:
+                    _log(f"Triggered {SNIP3D_HOTKEY_SPEC.upper()}!")
+                    threading.Thread(target=_dispatch_snip_to_3d, daemon=True).start()
+
             time.sleep(0.05)
     finally:
         user32.UnregisterHotKey(None, HOTKEY_ID)
-        _log("Unregistered global hotkey and exited cleanly.")
         if mute_registered:
             user32.UnregisterHotKey(None, HOTKEY_MUTE_ID)
+        if snip3d_registered:
+            user32.UnregisterHotKey(None, HOTKEY_SNIP3D_ID)
+        _log("Unregistered all global hotkeys and exited cleanly.")
 
 
 if __name__ == "__main__":

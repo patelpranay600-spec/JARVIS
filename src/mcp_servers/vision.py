@@ -91,9 +91,18 @@ def _format_ocr(lines: list[str]) -> str:
 
 
 def _get_pokemon_client():
-    global _hf_pokemon_client
+    global _hf_pokemon_client, GradioClient, handle_file
     if GradioClient is None:
-        raise RuntimeError("gradio_client is not installed. Run 'uv add gradio_client'.")
+        try:
+            from gradio_client import Client as _GC, handle_file as _hf
+            GradioClient = _GC
+            handle_file = _hf
+        except ImportError as exc:
+            raise RuntimeError(
+                f"gradio_client is not installed in {sys.executable} ({exc}). "
+                "Restart the daemon with 'uv run python -m src.daemon'."
+            ) from exc
+
     if _hf_pokemon_client is not None:
         return _hf_pokemon_client
 
@@ -108,7 +117,43 @@ def _get_pokemon_client():
             httpx_kwargs={"timeout": 120.0},
         )
         return _hf_pokemon_client
+def _preprocess_snip_for_3d(src_img: Path, remove_bg: bool = True) -> Path:
+    """Pad non-square snips onto a clean canvas and optionally isolate the subject with rembg."""
+    img = Image.open(src_img).convert("RGBA")
 
+    if remove_bg:
+        try:
+            from rembg import remove as rembg_remove
+            img = rembg_remove(img)
+            # Crop tightly around the isolated foreground with 12% margin
+            alpha = img.getchannel("A")
+            bbox = alpha.getbbox()
+            if bbox:
+                img = img.crop(bbox)
+        except Exception:
+            pass  # rembg is optional; HF Spaces also run their own background removal
+
+    w, h = img.size
+    side = int(max(w, h) * 1.18)
+    # Clamp tiny snips up to at least 512px and huge snips down to 1024px
+    target_side = max(512, min(1024, side))
+    scale = (target_side * 0.84) / float(max(w, h, 1))
+    resized = img.resize(
+        (max(1, int(w * scale)), max(1, int(h * scale))),
+        Image.Resampling.LANCZOS,
+    )
+
+    bg_color = (0, 0, 0, 0) if remove_bg else (255, 255, 255, 255)
+    canvas = Image.new("RGBA", (target_side, target_side), bg_color)
+    canvas.paste(
+        resized,
+        ((target_side - resized.width) // 2, (target_side - resized.height) // 2),
+        resized,
+    )
+
+    clean_path = SNIP_DIR / f"{src_img.stem}_clean3d.png"
+    canvas.save(clean_path)
+    return clean_path
 
 def _extract_gradio_image_path(result) -> Path | None:
     """Unpack a downloaded local image path from Gradio string, dict, or tuple outputs."""
@@ -516,8 +561,13 @@ def _image_to_3d(
 
     if chosen in ("mesh", "glb", "360", "hunyuan", "trellis"):
         backend = "trellis" if chosen == "trellis" else "hunyuan"
+        mesh_input = (
+            _preprocess_snip_for_3d(src_img, remove_bg=True)
+            if (image_path or "").strip().lower() in ("snip", "latest_snip")
+            else src_img
+        )
         try:
-            holo_id, glb_path, used_space = _build_glb_hologram(src_img, display_title, backend)
+            holo_id, glb_path, used_space = _build_glb_hologram(mesh_input, display_title, backend)
             url, launch_msg = _launch_hologram_url(holo_id)
             return (
                 f"SUCCESS: Generated 360-degree GLB mesh via {used_space} ({glb_path}). "
@@ -542,6 +592,26 @@ def _image_to_3d(
     except Exception as exc:
         return f"FAILED: Local Depth Anything V2 3D projection failed ({exc}). Ensure 'transformers' and 'torch' are installed."
 
+
+@mcp.tool()
+def snip_to_3d(
+    mode: str = "mesh",
+    title: str = "Snipped 3D Hologram",
+    depth_strength: float = 1.4,
+) -> str:
+    """[TIER 0] Open the screen snipping overlay so the user can box ANY object on screen and immediately project it as an interactive 3D hologram.
+
+    Args:
+        mode: 'mesh' for a full 360-degree textured GLB mesh (with automatic fast fallback), or 'fast' for instant offline CPU Depth Anything V2 3D point cloud.
+        title: Title displayed on the Three.js Hologram HUD.
+        depth_strength: Depth extrusion scale for 'fast' mode (default 1.4).
+    """
+    return _image_to_3d(
+        image_path="snip",
+        mode=mode,
+        title=title,
+        depth_strength=depth_strength,
+    )
 
 @mcp.tool()
 def image_to_3d(

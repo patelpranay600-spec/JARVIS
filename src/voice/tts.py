@@ -6,14 +6,17 @@ import re
 import threading
 import time
 
+from dotenv import load_dotenv
 import numpy as np
 import sounddevice as sd
+
+from src.utils.hud_state import set_hud_state, set_hud_voice_level
 
 try:
     from kokoro_onnx import Kokoro
 except ImportError:
     Kokoro = None
-from dotenv import load_dotenv
+
 try:
     import edge_tts
     import miniaudio
@@ -21,7 +24,10 @@ except ImportError:
     edge_tts = None
     miniaudio = None
 
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
+
 KOKORO_MODEL_PATH = os.getenv("JARVIS_KOKORO_MODEL", str(PROJECT_ROOT / "kokoro-v1.0.onnx"))
 KOKORO_VOICES_PATH = os.getenv("JARVIS_KOKORO_VOICES", str(PROJECT_ROOT / "voices-v1.0.bin"))
 
@@ -34,18 +40,10 @@ EDGE_RATE_HI = os.getenv("JARVIS_EDGE_RATE_HI", "+6%")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _SPEAKABLE_RE = re.compile(r"[A-Za-z0-9\u0900-\u097F]")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_CODE_BLOCK_RE = re.compile(r"```[\s\(\S\)]*?```")
 
 _kokoro_instance = None
 _kokoro_lock = threading.Lock()
-
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(PROJECT_ROOT / ".env")
-
-KOKORO_MODEL_PATH = os.getenv("JARVIS_KOKORO_MODEL", "")
-KOKORO_VOICES_PATH = os.getenv("JARVIS_KOKORO_VOICES", "")
-
 
 
 def is_hindi_text(text: str) -> bool:
@@ -54,6 +52,7 @@ def is_hindi_text(text: str) -> bool:
         return False
     latin_count = len(re.findall(r"[A-Za-z]", text))
     return deva_count >= latin_count * 0.25
+
 
 def _find_kokoro_files() -> tuple[Path, Path] | None:
     env_model = os.getenv("JARVIS_KOKORO_MODEL", "").strip()
@@ -101,10 +100,6 @@ def _get_kokoro():
         print(f"[TTS] Loading local Kokoro: {model_file}", flush=True)
         _kokoro_instance = Kokoro(str(model_file), str(voices_file))
         return _kokoro_instance
-
-
-def is_hindi_text(text: str) -> bool:
-    return bool(_DEVANAGARI_RE.search(text))
 
 
 def _clean_for_speech(text: str) -> str:
@@ -180,12 +175,26 @@ def synthesize_speech(text: str, speed_en: float = 1.08) -> tuple[np.ndarray, in
 
 
 def _play_blocking(samples: np.ndarray, sr: int) -> None:
-    duration = len(samples) / float(sr)
-    sd.play(samples, sr)
-    deadline = time.monotonic() + duration + 3.0
+    samples_f32 = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if len(samples_f32) == 0:
+        return
+
+    chunk_size = max(1, int(sr * 0.05))
+    duration = len(samples_f32) / float(sr)
+
+    sd.play(samples_f32, sr)
+    start_time = time.monotonic()
+    deadline = start_time + duration + 3.0
     stream = sd.get_stream()
+
     while stream is not None and stream.active and time.monotonic() < deadline:
+        idx = int(max(0.0, time.monotonic() - start_time) * sr)
+        chunk = samples_f32[idx : idx + chunk_size]
+        if len(chunk) > 0:
+            rms = float(np.sqrt(np.mean(np.square(chunk))))
+            set_hud_voice_level(rms, detail="KOKORO")
         time.sleep(0.05)
+
     if stream is not None and stream.active:
         sd.stop()
 
@@ -196,7 +205,10 @@ async def speak(text: str) -> None:
     if audio is None:
         return
     samples, sr = audio
-    await asyncio.to_thread(_play_blocking, samples, sr)
+    try:
+        await asyncio.to_thread(_play_blocking, samples, sr)
+    finally:
+        set_hud_state("listening")
 
 
 class StreamingSpeaker:
@@ -255,6 +267,7 @@ class StreamingSpeaker:
             sd.stop()
         except Exception:
             pass
+        set_hud_state("listening")
 
     def _synth_worker(self) -> None:
         try:
@@ -274,14 +287,17 @@ class StreamingSpeaker:
             self._audio_q.put(None)
 
     def _play_worker(self) -> None:
-        while True:
-            item = self._audio_q.get()
-            if item is None:
-                break
-            if self._stopped:
-                continue
-            samples, sr = item
-            try:
-                _play_blocking(samples, sr)
-            except Exception as exc:
-                print(f"[TTS] Playback error: {exc}", flush=True)
+        try:
+            while True:
+                item = self._audio_q.get()
+                if item is None:
+                    break
+                if self._stopped:
+                    continue
+                samples, sr = item
+                try:
+                    _play_blocking(samples, sr)
+                except Exception as exc:
+                    print(f"[TTS] Playback error: {exc}", flush=True)
+        finally:
+            set_hud_state("listening")

@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "beautifulsoup4>=4.15.0",
+    "ctranslate2>=4.9.5",
     "edge-tts>=7.4.2",
     "faster-whisper>=1.2.1",
     "fastmcp<3.0.0",
@@ -22,6 +23,7 @@ dependencies = [
     "mss>=10.2.0",
     "notion-client>=3.1.0",
     "numpy>=2.2.6",
+    "nvidia-ml-py>=13.620.70",
     "onnxruntime>=1.24.3",
     "opentelemetry-sdk>=1.46.1",
     "pillow>=12.3.0",
@@ -32,6 +34,7 @@ dependencies = [
     "pydantic-settings>=2.15.0",
     "pygetwindow>=0.0.9",
     "pyperclip>=1.11.0",
+    "pyside6-essentials>=6.12.1",
     "python-dotenv>=1.2.4",
     "rapidocr>=3.10.1",
     "rich>=15.0.0",

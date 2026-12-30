@@ -9,21 +9,16 @@ import time
 
 from dotenv import load_dotenv
 
-ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ENV_PATH = PROJECT_ROOT / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
-
-def _wait_for_core_services(timeout_sec: float = 30.0) -> None:
-    """Give PostgreSQL (5432) and Ollama (11434) a brief window to bind after Windows login."""
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline and not _STOP.is_set():
-        pg_ready = is_port_open(5432)
-        ollama_ready = is_port_open(11434)
-        if pg_ready and ollama_ready:
-            return
-        time.sleep(1.5)
 LOGS_DIR = Path.home() / "jarvis_workspace" / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+HUD_ENABLED = os.getenv("JARVIS_HUD_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+MAX_RAPID_CRASHES = 5
+CRASH_WINDOW_SEC = 60.0
 
 MCP_SERVERS = [
     {"name": "workspace", "module": "src.mcp_servers.workspace", "port": 8001},
@@ -49,11 +44,28 @@ def is_port_open(port: int, host: str = "127.0.0.1") -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
+def _wait_for_core_services(timeout_sec: float = 30.0) -> None:
+    """Give PostgreSQL (5432) and Ollama (11434) a brief window to bind after Windows login."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline and not _STOP.is_set():
+        if is_port_open(5432) and is_port_open(11434):
+            return
+        time.sleep(1.5)
+
+
 def _spawn_worker(name: str, module: str) -> tuple[subprocess.Popen, object]:
-    log_file = open(LOGS_DIR / f"{name}.log", "a", encoding="utf-8")
+    log_file = open(LOGS_DIR / f"{name}.log", "a", encoding="utf-8", buffering=1)
+    log_file.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Daemon] Starting {module}...\n")
+    log_file.flush()
+
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     proc = subprocess.Popen(
         [sys.executable, "-m", module],
+        cwd=str(PROJECT_ROOT),
+        env=env,
         stdout=log_file,
         stderr=subprocess.STDOUT,
         creationflags=creationflags,
@@ -73,36 +85,108 @@ def main() -> None:
         print("JARVIS background daemon is already running.", flush=True)
         return
 
+    _wait_for_core_services(timeout_sec=30.0)
+    if _STOP.is_set():
+        return
+
     workers: dict[str, dict] = {}
+
     for srv in MCP_SERVERS:
         proc, lf = _spawn_worker(srv["name"], srv["module"])
-        workers[srv["name"]] = {"module": srv["module"], "proc": proc, "log": lf}
+        workers[srv["name"]] = {
+            "module": srv["module"],
+            "proc": proc,
+            "log": lf,
+            "respect_clean_exit": False,
+            "crash_times": [],
+            "disabled": False,
+        }
 
-    hk_proc, hk_log = _spawn_worker("hotkey_listener", "src.utils.hotkey_listener")
-    workers["hotkey_listener"] = {
-        "module": "src.utils.hotkey_listener",
-        "proc": hk_proc,
-        "log": hk_log,
-    }
+    background_apps: list[tuple[str, str, bool]] = [
+        ("hotkey_listener", "src.utils.hotkey_listener", False),
+    ]
+    if HUD_ENABLED:
+        background_apps.append(("arc_hud", "src.ui.arc_hud", True))
+
+    for app_name, app_module, respect_clean_exit in background_apps:
+        proc, lf = _spawn_worker(app_name, app_module)
+        workers[app_name] = {
+            "module": app_module,
+            "proc": proc,
+            "log": lf,
+            "respect_clean_exit": respect_clean_exit,
+            "crash_times": [],
+            "disabled": False,
+        }
 
     try:
         while not _STOP.is_set():
+            now = time.monotonic()
             for name, info in workers.items():
-                if info["proc"].poll() is not None:
+                if info["disabled"]:
+                    continue
+
+                rc = info["proc"].poll()
+                if rc is None:
+                    continue
+
+                # Respect user clicking "Quit JARVIS HUD" (exit code 0) instead of force-respawning
+                if info["respect_clean_exit"] and rc == 0:
+                    info["log"].write(
+                        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Daemon] {name} exited cleanly (code 0); not respawning.\n"
+                    )
                     info["log"].close()
-                    proc, lf = _spawn_worker(name, info["module"])
-                    info["proc"] = proc
-                    info["log"] = lf
-            time.sleep(5.0)
+                    info["disabled"] = True
+                    continue
+
+                # Prevent infinite crash loops (e.g., missing PySide6 or Session 0 headless task)
+                recent_crashes = [t for t in info["crash_times"] if now - t < CRASH_WINDOW_SEC]
+                recent_crashes.append(now)
+                info["crash_times"] = recent_crashes
+
+                if len(recent_crashes) >= MAX_RAPID_CRASHES:
+                    info["log"].write(
+                        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Daemon] Disabling auto-restart for {name} "
+                        f"after {MAX_RAPID_CRASHES} rapid crashes (last exit code {rc}).\n"
+                    )
+                    info["log"].close()
+                    info["disabled"] = True
+                    continue
+
+                info["log"].write(
+                    f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Daemon] {name} exited (code {rc}); restarting...\n"
+                )
+                info["log"].close()
+                proc, lf = _spawn_worker(name, info["module"])
+                info["proc"] = proc
+                info["log"] = lf
+
+            _STOP.wait(5.0)
     finally:
+        # Pass 1: request termination for all active workers simultaneously
+        for info in workers.values():
+            if info["proc"].poll() is None:
+                try:
+                    info["proc"].terminate()
+                except Exception:
+                    pass
+
+        # Pass 2: wait briefly, force-kill stragglers, and close log files
         for info in workers.values():
             try:
-                info["proc"].terminate()
-                info["proc"].wait(timeout=3)
+                if info["proc"].poll() is None:
+                    info["proc"].wait(timeout=3.0)
             except Exception:
-                info["proc"].kill()
+                try:
+                    info["proc"].kill()
+                except Exception:
+                    pass
             finally:
-                info["log"].close()
+                try:
+                    if not info["log"].closed:
+                        info["log"].close()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

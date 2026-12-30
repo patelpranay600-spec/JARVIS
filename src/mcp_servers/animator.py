@@ -15,6 +15,20 @@ from pathlib import Path
 from fastmcp import FastMCP
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+try:
+    from src.voice.tts import _clean_for_speech, synthesize_speech
+except Exception as _tts_exc:
+    print(f"[Animator] TTS import failed: {_tts_exc!r}", file=sys.stderr, flush=True)
+
+    def _clean_for_speech(text: str) -> str:
+        return text
+
+    def synthesize_speech(text: str, speed_en: float = 1.04):
+        return None
 
 try:
     from src.voice.tts import _clean_for_speech, synthesize_speech
@@ -572,6 +586,10 @@ def _synth_step_wav(scene_id: str, step_idx: int) -> bytes | None:
     key = (scene_id, step_idx)
     if key in _AUDIO_CACHE:
         return _AUDIO_CACHE[key]
+    result = synthesize_speech(spoken, speed_en=1.04)
+    if result is None:
+        print(f"[Animator] synthesize_speech returned None for step {step_idx}", file=sys.stderr, flush=True)
+        return None
 
     scene = _SCENES.get(scene_id)
     if not scene:
