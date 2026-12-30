@@ -1,13 +1,11 @@
 import asyncio
-import json
-import re
-import sys
 from datetime import datetime
+import json
+import os
 from pathlib import Path
-from src.memory.schema import init_memory_schema
-from src.memory.store import MemoryStore
-from src.memory.worker import extract_and_store_memories
-from src.core.graph import TIER_1_TOOLS, build_jarvis_graph
+import re
+import selectors
+import sys
 
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
@@ -20,13 +18,16 @@ from rich.table import Table
 
 from src.ambient.daemon import BRIEF_FILE, _build_ambient_llm, generate_daily_brief
 from src.core.db import get_checkpointer
-from src.core.graph import build_jarvis_graph
-
+from src.core.graph import TIER_1_TOOLS, build_jarvis_graph
+from src.memory.schema import init_memory_schema
+from src.memory.store import MemoryStore
+from src.memory.worker import extract_and_store_memories
+from src.voice.mute_state import is_hard_muted, is_stage_speaking
+from src.voice.tts import StreamingSpeaker
 
 console = Console()
 TASKS_FILE = Path.home() / "jarvis_notes" / "tasks.md"
 TASK_LINE_RE = re.compile(r"^- \[([ xX])\] \[(\d+)\] (.+)$")
-
 
 
 async def handle_slash_command(
@@ -47,6 +48,7 @@ async def handle_slash_command(
             Panel(
                 "/brainstorm            Switch to DeepSeek-R1-8B (read-only memory, no tools)\n"
                 "/exec                  Switch to Qwen 3.5 9B (MCP tools enabled)\n"
+                "/speak [on|off]        Toggle spoken TTS output in text CLI mode\n"
                 "/commit [n]            Extract & save memories from the last n messages (default 10)\n"
                 "/brief                 Generate and display today's daily brief on demand\n"
                 "/memory                List active semantic memories in pgvector\n"
@@ -76,6 +78,7 @@ async def handle_slash_command(
             "[dim](Qwen 3.5 9B | MCP tools enabled)[/dim]"
         )
         return current_thread, "exec"
+
     if cmd == "/tools":
         if not tools:
             console.print("[dim]No MCP tools loaded.[/dim]")
@@ -129,7 +132,6 @@ async def handle_slash_command(
                 f"[bold green]Committed {facts_count} semantic fact(s) and {ep_text} to pgvector.[/bold green]"
             )
         return current_thread, current_mode
-    
 
     if cmd == "/brief":
         with console.status("[bold green]Generating daily brief...[/bold green]"):
@@ -254,8 +256,9 @@ async def run_turn(
     config: dict,
     mode: str = "exec",
     desktop_autopilot: bool = False,
+    speak_enabled: bool = True,
 ):
-    """Stream tokens live via astream_events and handle Tier 1 approval interrupts."""
+    """Stream tokens live via astream_events, speak via StreamingSpeaker, and handle Tier 1 interrupts."""
     current_input = user_input
     panel_title = (
         "[bold magenta]JARVIS [BRAINSTORM][/bold magenta]"
@@ -268,6 +271,12 @@ async def run_turn(
     while True:
         buffer = ""
         live: Live | None = None
+        shown_thinking = False
+        speaker: StreamingSpeaker | None = (
+            StreamingSpeaker()
+            if speak_enabled and not is_hard_muted() and not is_stage_speaking()
+            else None
+        )
 
         try:
             async for event in graph.astream_events(
@@ -277,7 +286,13 @@ async def run_turn(
 
                 if kind == "on_chat_model_stream":
                     chunk = event["data"]["chunk"]
+                    reasoning = (chunk.additional_kwargs or {}).get("reasoning_content")
                     token = chunk.content if isinstance(chunk.content, str) else ""
+
+                    if reasoning and not shown_thinking and not buffer:
+                        console.print("[dim]Thinking...[/dim]")
+                        shown_thinking = True
+
                     if not token:
                         continue
 
@@ -299,22 +314,44 @@ async def run_turn(
                             border_style=panel_border,
                         )
                     )
+                    if speaker and not is_hard_muted() and not is_stage_speaking():
+                        speaker.feed(token)
 
                 elif kind == "on_chat_model_end":
                     if live is not None:
                         live.stop()
                         live = None
                         buffer = ""
+                    output = event["data"].get("output")
+                    meta = getattr(output, "response_metadata", {}) or {}
+                    if meta.get("done_reason") == "length":
+                        eval_cnt = meta.get("eval_count", "?")
+                        console.print(
+                            f"[bold yellow]⚠ Truncated at {eval_cnt} output tokens (done_reason=length).[/bold yellow]"
+                        )
+
+                elif kind == "on_tool_start":
+                    if live is not None:
+                        live.stop()
+                        live = None
+                        buffer = ""
+                    console.print(f"[dim]⚙ Running tool: {event['name']}...[/dim]")
 
                 elif kind == "on_tool_end":
                     if live is not None:
                         live.stop()
                         live = None
                         buffer = ""
-                    console.print(f"[dim]⚙ Executed tool: {event['name']}[/dim]")
+                    console.print(f"[dim]✓ Executed tool: {event['name']}[/dim]")
+        except KeyboardInterrupt:
+            if speaker is not None:
+                speaker.stop()
+            raise
         finally:
             if live is not None:
                 live.stop()
+            if speaker is not None:
+                await asyncio.to_thread(speaker.finish)
 
         # Check if the graph paused at a Tier 1 interrupt()
         state = await graph.aget_state(config)
@@ -330,21 +367,17 @@ async def run_turn(
             )
         )
         tool_names = [tc["name"] for tc in payload["tool_calls"]]
-        if desktop_autopilot and all(name.startswith("desktop_") for name in tool_names):
-            console.print(f"[dim]⚡ Autopilot running: {', '.join(tool_names)}[/dim]")
+        if desktop_autopilot and tool_names and all(name.startswith("desktop_") for name in tool_names):
+            console.print(f"[bold green]⚡ Autopilot running:[/bold green] {', '.join(tool_names)}")
             current_input = Command(resume="approve")
             continue
 
-        if desktop_autopilot:
-            console.print("[bold green]⚡ Desktop Autopilot approved this tool automatically[/bold green]")
-            current_input = Command(resume="approve")
-        else:
-            choice = Prompt.ask(
-                "[bold yellow]Approve execution?[/bold yellow]",
-                choices=["y", "n"],
-                default="n",
-            )
-            current_input = Command(resume="approve" if choice == "y" else "reject")
+        choice = Prompt.ask(
+            "[bold yellow]Approve execution?[/bold yellow]",
+            choices=["y", "n"],
+            default="n",
+        )
+        current_input = Command(resume="approve" if choice == "y" else "reject")
 
     if not received_text:
         console.print(
@@ -362,9 +395,12 @@ async def main():
     thread_id = "jarvis-main"
     mode = "exec"
     desktop_autopilot = False
+    speak_enabled = os.getenv("JARVIS_CLI_SPEAK", "true").lower() in ("1", "true", "yes")
 
+    voice_state = "ON" if speak_enabled else "OFF"
     console.print(
-        "[dim]Connected to Postgres. Type /help for commands or 'exit' to quit.[/dim]\n"
+        f"[dim]Connected to Postgres. Voice output: {voice_state} (/speak to toggle). "
+        "Type /help for commands or 'exit' to quit.[/dim]\n"
     )
 
     try:
@@ -384,6 +420,17 @@ async def main():
                 break
 
             lowered_text = user_text.lower()
+            if lowered_text in ("/speak", "/speak on", "/speak off"):
+                if lowered_text == "/speak on":
+                    speak_enabled = True
+                elif lowered_text == "/speak off":
+                    speak_enabled = False
+                else:
+                    speak_enabled = not speak_enabled
+                state_label = "ON" if speak_enabled else "OFF"
+                console.print(f"[bold cyan]🔊 CLI voice output: {state_label}[/bold cyan]")
+                continue
+
             if lowered_text in (
                 "/autopilot",
                 "/autopilot on",
@@ -417,7 +464,9 @@ async def main():
                 {"messages": [HumanMessage(content=user_text)], "mode": mode},
                 config,
                 mode=mode,
-             )
+                desktop_autopilot=desktop_autopilot,
+                speak_enabled=speak_enabled,
+            )
 
             # Background memory extraction in exec mode only to avoid VRAM model-swap thrashing
             if mode == "exec":
@@ -437,5 +486,9 @@ async def main():
 
 if __name__ == "__main__":
     if sys.platform == "win32":
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    asyncio.run(main())
+        asyncio.run(
+            main(),
+            loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector()),
+        )
+    else:
+        asyncio.run(main())

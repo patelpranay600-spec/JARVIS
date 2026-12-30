@@ -14,6 +14,7 @@ from pathlib import Path
 
 from fastmcp import FastMCP
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
 try:
     from src.voice.tts import _clean_for_speech, synthesize_speech
@@ -47,6 +48,488 @@ _SCENE_ORDER: list[str] = []
 _TTS_LOCK = threading.Lock()
 _SERVER_LOCK = threading.Lock()
 _STAGE_SERVER: ThreadingHTTPServer | None = None
+HOLO_DIR = Path.home() / "jarvis_workspace" / "holograms"
+HOLO_DIR.mkdir(parents=True, exist_ok=True)
+
+_HOLO_MIME = {
+    ".glb": "model/gltf-binary",
+    ".gltf": "model/gltf+json",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".json": "application/json; charset=utf-8",
+}
+
+HOLO_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>JARVIS Hologram Stage — __TITLE__</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  :root {
+    --bg: #040812; --panel: rgba(10, 18, 34, 0.84); --border: rgba(56, 189, 248, 0.3);
+    --cyan: #38bdf8; --emerald: #34d399; --amber: #fbbf24; --text: #e2e8f0; --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: radial-gradient(circle at 50% 35%, #0c1d38 0%, var(--bg) 72%); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; }
+  #viewport { position: fixed; inset: 0; }
+  .hud-top {
+    position: fixed; top: 16px; left: 20px; right: 20px; z-index: 10;
+    display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none;
+  }
+  .title-card {
+    pointer-events: auto; background: var(--panel); border: 1px solid var(--border);
+    backdrop-filter: blur(10px); border-radius: 12px; padding: 12px 18px;
+    box-shadow: 0 0 28px rgba(56, 189, 248, 0.14);
+  }
+  .title-card h1 { font-size: 16px; color: var(--cyan); letter-spacing: 0.6px; text-transform: uppercase; }
+  .title-card .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .pill {
+    pointer-events: auto; font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--border); color: var(--emerald);
+    letter-spacing: 0.4px;
+  }
+  .hud-bottom {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 10;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border); backdrop-filter: blur(10px);
+    padding: 10px 16px; border-radius: 14px; max-width: 94vw;
+  }
+  button {
+    background: rgba(30, 41, 59, 0.9); color: var(--text); border: 1px solid #334155;
+    padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  button:hover { border-color: var(--cyan); color: var(--cyan); }
+  button.active { background: rgba(56, 189, 248, 0.22); border-color: var(--cyan); color: var(--cyan); }
+  .slider-wrap { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  input[type="range"] { width: 88px; accent-color: var(--cyan); }
+  #loading {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    z-index: 20; pointer-events: none; font-size: 15px; color: var(--cyan); letter-spacing: 1px;
+  }
+</style>
+</head>
+<body>
+<div id="viewport"></div>
+<div id="loading">INITIALIZING HOLOGRAM PROJECTION...</div>
+
+<div class="hud-top">
+  <div class="title-card">
+    <h1 id="holo-title"></h1>
+    <div class="sub" id="holo-sub"></div>
+  </div>
+  <div class="pill" id="mode-badge">HOLOGRAM ONLINE</div>
+</div>
+
+<div class="hud-bottom">
+  <button id="btn-holo" class="active">Hologram: ON (H)</button>
+  <button id="btn-wire">Wireframe (W)</button>
+  <button id="btn-surface" style="display:none;">View: Points (V)</button>
+  <button id="btn-spin" class="active">Spin: ON (R)</button>
+  <button id="btn-reset">Reset View (0)</button>
+  <label class="slider-wrap" id="wrap-depth" style="display:none;">
+    Depth <input id="sl-depth" type="range" min="0.2" max="3.0" step="0.1" value="1.4" />
+  </label>
+  <label class="slider-wrap" id="wrap-size" style="display:none;">
+    Pt Size <input id="sl-size" type="range" min="1.0" max="6.0" step="0.2" value="2.8" />
+  </label>
+  <label class="slider-wrap" id="wrap-cut" style="display:none;">
+    BG Cut <input id="sl-cut" type="range" min="0" max="0.65" step="0.02" value="0.06" />
+  </label>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const MANIFEST = __MANIFEST_JSON__;
+const HOLO_ID = "__HOLO_ID__";
+const ASSET_BASE = `/holo-asset/${encodeURIComponent(HOLO_ID)}/`;
+
+document.getElementById("holo-title").textContent = MANIFEST.title || "3D Hologram";
+document.getElementById("holo-sub").textContent = MANIFEST.subtitle || "Left-drag: Orbit | Scroll: Zoom | Right-drag: Pan";
+document.getElementById("mode-badge").textContent = MANIFEST.kind === "glb" ? "360° GLB MESH" : "DEPTH V2 POINT CLOUD";
+
+const container = document.getElementById("viewport");
+const loadingEl = document.getElementById("loading");
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.05, 100);
+camera.position.set(0, 1.35, 3.8);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+container.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.target.set(0, 0.9, 0);
+controls.update();
+
+// Studio + holographic lighting
+scene.add(new THREE.AmbientLight(0xdbeafe, 0.95));
+const keyLight = new THREE.DirectionalLight(0xffffff, 2.0);
+keyLight.position.set(4, 6, 5);
+scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0x38bdf8, 1.4);
+rimLight.position.set(-5, 3, -4);
+scene.add(rimLight);
+const fillLight = new THREE.PointLight(0x34d399, 0.8, 15);
+fillLight.position.set(0, 2.5, 3);
+scene.add(fillLight);
+
+// Holographic grid floor + glowing pedestal ring
+const grid = new THREE.GridHelper(10, 28, 0x38bdf8, 0x132238);
+grid.material.opacity = 0.35;
+grid.material.transparent = true;
+scene.add(grid);
+
+const ringGeo = new THREE.RingGeometry(1.32, 1.38, 96);
+const ringMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.65 });
+const baseRing = new THREE.Mesh(ringGeo, ringMat);
+baseRing.rotation.x = -Math.PI / 2;
+baseRing.position.y = 0.005;
+scene.add(baseRing);
+
+// Vertical sweep scan ring
+const scanRing = new THREE.Mesh(
+  new THREE.RingGeometry(1.22, 1.25, 72),
+  new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.32 })
+);
+scanRing.rotation.x = -Math.PI / 2;
+scene.add(scanRing);
+
+const rootGroup = new THREE.Group();
+scene.add(rootGroup);
+
+let holoMode = MANIFEST.kind !== "glb"; // Start GLB in true PBR color, point clouds in hologram or color
+let wireframeOn = false;
+let autoSpin = true;
+let showSurface = false;
+
+let glbRoot = null;
+let pcPoints = null;
+let pcSurface = null;
+let pcMeta = null;
+
+const btnHolo = document.getElementById("btn-holo");
+const btnWire = document.getElementById("btn-wire");
+const btnSurface = document.getElementById("btn-surface");
+const btnSpin = document.getElementById("btn-spin");
+const slDepth = document.getElementById("sl-depth");
+const slSize = document.getElementById("sl-size");
+const slCut = document.getElementById("sl-cut");
+
+function syncButtons() {
+  btnHolo.classList.toggle("active", holoMode);
+  btnHolo.textContent = holoMode ? "Hologram: ON (H)" : "True Color (H)";
+  btnWire.classList.toggle("active", wireframeOn);
+  btnSpin.classList.toggle("active", autoSpin);
+  btnSpin.textContent = autoSpin ? "Spin: ON (R)" : "Spin: OFF (R)";
+  btnSurface.textContent = showSurface ? "View: Surface (V)" : "View: Points (V)";
+}
+
+function applyGlbShader() {
+  if (!glbRoot) return;
+  glbRoot.traverse((obj) => {
+    if (!obj.isMesh) return;
+    if (!obj.userData.origMat) obj.userData.origMat = obj.material;
+    if (holoMode) {
+      obj.material = new THREE.MeshPhongMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0ea5e9,
+        emissiveIntensity: 0.55,
+        transparent: true,
+        opacity: wireframeOn ? 0.88 : 0.72,
+        wireframe: wireframeOn,
+        shininess: 90,
+      });
+    } else {
+      const mat = obj.userData.origMat;
+      if (Array.isArray(mat)) mat.forEach((m) => { m.wireframe = wireframeOn; });
+      else if (mat) mat.wireframe = wireframeOn;
+      obj.material = mat;
+    }
+  });
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = url;
+  });
+}
+
+function rebuildPointCloudGeometry() {
+  if (!pcMeta) return;
+  const { w, h, rgb, depth } = pcMeta;
+  const depthScale = parseFloat(slDepth.value);
+  const cutoff = parseFloat(slCut.value);
+  const aspect = w / h;
+  const worldH = 2.0;
+  const worldW = worldH * aspect;
+
+  // 1. Points cloud
+  const positions = [];
+  const colors = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const d = depth[idx] / 255.0;
+      if (d < cutoff) continue;
+      const px = ((x / (w - 1)) - 0.5) * worldW;
+      const py = (0.5 - (y / (h - 1))) * worldH + 1.1;
+      const pz = (d - 0.5) * depthScale;
+      positions.push(px, py, pz);
+
+      if (holoMode) {
+        const lum = (0.299 * rgb[idx * 4] + 0.587 * rgb[idx * 4 + 1] + 0.114 * rgb[idx * 4 + 2]) / 255.0;
+        const boost = 0.35 + 0.65 * Math.max(lum, d);
+        colors.push(0.15 * boost, 0.78 * boost, 1.0 * boost);
+      } else {
+        colors.push(rgb[idx * 4] / 255.0, rgb[idx * 4 + 1] / 255.0, rgb[idx * 4 + 2] / 255.0);
+      }
+    }
+  }
+
+  if (pcPoints) {
+    pcPoints.geometry.dispose();
+    rootGroup.remove(pcPoints);
+  }
+  const pGeo = new THREE.BufferGeometry();
+  pGeo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  pGeo.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  const pMat = new THREE.PointsMaterial({
+    size: parseFloat(slSize.value) * 0.0085,
+    vertexColors: true,
+    transparent: true,
+    opacity: holoMode ? 0.92 : 1.0,
+    sizeAttenuation: true,
+  });
+  pcPoints = new THREE.Points(pGeo, pMat);
+  pcPoints.visible = !showSurface;
+  rootGroup.add(pcPoints);
+
+  // 2. Displaced relief surface mesh
+  if (pcSurface) {
+    pcSurface.geometry.dispose();
+    pcSurface.material.dispose();
+    rootGroup.remove(pcSurface);
+  }
+  const segW = Math.min(w - 1, 140);
+  const segH = Math.min(h - 1, 140);
+  const mGeo = new THREE.PlaneGeometry(worldW, worldH, segW, segH);
+  const posAttr = mGeo.attributes.position;
+  const colArr = new Float32Array(posAttr.count * 3);
+  for (let i = 0; i < posAttr.count; i++) {
+    const u = (posAttr.getX(i) / worldW) + 0.5;
+    const v = 0.5 - (posAttr.getY(i) / worldH);
+    const ix = Math.min(w - 1, Math.max(0, Math.round(u * (w - 1))));
+    const iy = Math.min(h - 1, Math.max(0, Math.round(v * (h - 1))));
+    const idx = iy * w + ix;
+    const d = depth[idx] / 255.0;
+    posAttr.setZ(i, (d - 0.5) * depthScale);
+    if (holoMode) {
+      const b = 0.35 + 0.65 * d;
+      colArr[i * 3] = 0.14 * b; colArr[i * 3 + 1] = 0.78 * b; colArr[i * 3 + 2] = 1.0 * b;
+    } else {
+      colArr[i * 3] = rgb[idx * 4] / 255.0; colArr[i * 3 + 1] = rgb[idx * 4 + 1] / 255.0; colArr[i * 3 + 2] = rgb[idx * 4 + 2] / 255.0;
+    }
+  }
+  mGeo.setAttribute("color", new THREE.BufferAttribute(colArr, 3));
+  mGeo.computeVertexNormals();
+  const mMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.45,
+    metalness: holoMode ? 0.35 : 0.08,
+    wireframe: wireframeOn,
+    side: THREE.DoubleSide,
+  });
+  pcSurface = new THREE.Mesh(mGeo, mMat);
+  pcSurface.position.y = 1.1;
+  pcSurface.visible = showSurface;
+  rootGroup.add(pcSurface);
+}
+
+async function initScene() {
+  try {
+    if (MANIFEST.kind === "glb") {
+      holoMode = false;
+      syncButtons();
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(ASSET_BASE + MANIFEST.glb);
+      glbRoot = gltf.scene;
+      const box = new THREE.Box3().setFromObject(glbRoot);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z) || 1;
+      const scale = 2.2 / maxDim;
+      glbRoot.scale.setScalar(scale);
+      glbRoot.position.set(-center.x * scale, -box.min.y * scale + 0.05, -center.z * scale);
+      rootGroup.add(glbRoot);
+      applyGlbShader();
+    } else {
+      document.getElementById("btn-surface").style.display = "inline-block";
+      document.getElementById("wrap-depth").style.display = "flex";
+      document.getElementById("wrap-size").style.display = "flex";
+      document.getElementById("wrap-cut").style.display = "flex";
+      slDepth.value = String(MANIFEST.depth_strength || 1.4);
+      holoMode = false;
+      syncButtons();
+
+      const [cImg, dImg] = await Promise.all([
+        loadImage(ASSET_BASE + MANIFEST.color),
+        loadImage(ASSET_BASE + MANIFEST.depth),
+      ]);
+      const w = cImg.width, h = cImg.height;
+      const cv = document.createElement("canvas");
+      cv.width = w; cv.height = h;
+      const ctx = cv.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(cImg, 0, 0, w, h);
+      const rgb = new Uint8ClampedArray(ctx.getImageData(0, 0, w, h).data);
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(dImg, 0, 0, w, h);
+      const dRaw = ctx.getImageData(0, 0, w, h).data;
+      const depth = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i++) depth[i] = dRaw[i * 4];
+      pcMeta = { w, h, rgb, depth };
+      rebuildPointCloudGeometry();
+    }
+    loadingEl.style.display = "none";
+  } catch (err) {
+    loadingEl.textContent = "FAILED TO LOAD 3D HOLOGRAM: " + err;
+    console.error(err);
+  }
+}
+
+btnHolo.onclick = () => {
+  holoMode = !holoMode;
+  syncButtons();
+  if (MANIFEST.kind === "glb") applyGlbShader();
+  else rebuildPointCloudGeometry();
+};
+
+btnWire.onclick = () => {
+  wireframeOn = !wireframeOn;
+  if (MANIFEST.kind !== "glb" && wireframeOn) showSurface = true;
+  syncButtons();
+  if (MANIFEST.kind === "glb") applyGlbShader();
+  else rebuildPointCloudGeometry();
+};
+
+btnSurface.onclick = () => {
+  showSurface = !showSurface;
+  syncButtons();
+  if (pcPoints) pcPoints.visible = !showSurface;
+  if (pcSurface) pcSurface.visible = showSurface;
+};
+
+btnSpin.onclick = () => { autoSpin = !autoSpin; syncButtons(); };
+
+document.getElementById("btn-reset").onclick = () => {
+  camera.position.set(0, 1.35, 3.8);
+  controls.target.set(0, 0.9, 0);
+  rootGroup.rotation.set(0, 0, 0);
+  controls.update();
+};
+
+slDepth.oninput = () => rebuildPointCloudGeometry();
+slCut.oninput = () => rebuildPointCloudGeometry();
+slSize.oninput = () => {
+  if (pcPoints) pcPoints.material.size = parseFloat(slSize.value) * 0.0085;
+};
+
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "h") btnHolo.click();
+  else if (k === "w") btnWire.click();
+  else if (k === "v" && MANIFEST.kind !== "glb") btnSurface.click();
+  else if (k === "r" || e.code === "Space") { e.preventDefault(); btnSpin.click(); }
+  else if (k === "0") document.getElementById("btn-reset").click();
+});
+
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+const clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  const t = clock.getElapsedTime();
+  if (autoSpin) rootGroup.rotation.y += 0.0055;
+  scanRing.position.y = 0.08 + ((Math.sin(t * 1.4) + 1) * 0.5) * 2.1;
+  scanRing.material.opacity = holoMode ? 0.36 : 0.12;
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+initScene();
+animate();
+</script>
+</body>
+</html>
+"""
+
+
+class NodeSpec(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str = Field(description="Short unique node ID, e.g. 'q', 'k', 'attn'")
+    label: str = Field(description="Main text shown inside the node")
+    sublabel: str = Field(default="", description="Optional short subtext or math like 'd_k'")
+    x: float = Field(default=50, description="Horizontal position from 10 to 90")
+    y: float = Field(default=50, description="Vertical position from 15 to 85")
+    color: str = Field(default="cyan", description="cyan, emerald, amber, rose, violet, blue, or slate")
+    shape: str = Field(default="rect", description="rect, pill, or circle")
+
+
+class EdgeSpec(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    source: str = Field(default="", description="Source node ID")
+    target: str = Field(default="", description="Target node ID")
+    label: str = Field(default="", description="Short arrow label, e.g. 'matmul'")
+    packet: bool = Field(default=True, description="Animate a glowing packet along this arrow")
+
+
+class StepSpec(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    heading: str = Field(description="Short step title")
+    caption: str = Field(default="", description="1-2 sentence on-screen explanation")
+    narration: str = Field(default="", description="Natural spoken narration (pronounce math in words)")
+    latex: str = Field(default="", description="Optional pure KaTeX equation without $ delimiters")
+    nodes: list[NodeSpec] = Field(
+        default_factory=list,
+        description="2 to 6 diagram nodes to draw on the SVG canvas for this step",
+    )
+    edges: list[EdgeSpec] = Field(
+        default_factory=list,
+        description="Directed arrows connecting node IDs in this step",
+    )
+    highlights: list[str] = Field(
+        default_factory=list,
+        description="Node IDs to highlight with glow in this step",
+    )
+    duration_ms: int = Field(default=5500, description="Fallback step duration in milliseconds")
 
 
 def _slug(text: str) -> str:
@@ -69,13 +552,12 @@ def _clean_latex(raw: str) -> str:
 
 
 def _spoken_from_step(step: dict) -> str:
-    """Build clean spoken narration for Kokoro from step.narration or heading + caption."""
+    """Build clean spoken narration from step.narration or heading + caption."""
     raw = (step.get("narration") or "").strip()
     if not raw:
         heading = (step.get("heading") or "").strip()
         caption = (step.get("caption") or "").strip()
         raw = f"{heading}. {caption}" if heading and caption else (caption or heading)
-    # Strip any stray LaTeX markup so Kokoro reads smooth English
     raw = re.sub(r"\$\$(.*?)\$\$", r" \1 ", raw)
     raw = re.sub(r"\$(.*?)\$", r" \1 ", raw)
     raw = re.sub(r"\\text\{([^}]*)\}", r"\1", raw)
@@ -124,7 +606,6 @@ def _synth_step_wav(scene_id: str, step_idx: int) -> bytes | None:
         return wav_bytes
 
 
-
 def _prewarm_scene_audio(scene_id: str, total_steps: int) -> None:
     for idx in range(total_steps):
         if scene_id not in _SCENES:
@@ -137,10 +618,17 @@ def _prewarm_scene_audio(scene_id: str, total_steps: int) -> None:
 
 class _StageHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        return  # Keep MCP server logs quiet
+        return
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+
+        if path == "/" and _SCENE_ORDER:
+            latest = _SCENE_ORDER[-1]
+            self.send_response(302)
+            self.send_header("Location", f"/scene/{latest}")
+            self.end_headers()
+            return
 
         if path.startswith("/scene/"):
             scene_id = path[len("/scene/") :].strip("/")
@@ -155,14 +643,15 @@ class _StageHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+
         if path == "/status":
-          payload = json.dumps({"speaking": time.monotonic() < _STAGE_SPEAKING_UNTIL}).encode("utf-8")
-          self.send_response(200)
-          self.send_header("Content-Type", "application/json")
-          self.send_header("Content-Length", str(len(payload)))
-          self.end_headers()
-          self.wfile.write(payload)
-          return
+            payload = json.dumps({"speaking": time.monotonic() < _STAGE_SPEAKING_UNTIL}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
 
         if path.startswith("/audio/"):
             m = re.match(r"^/audio/([^/]+)/(\d+)\.wav$", path)
@@ -180,6 +669,54 @@ class _StageHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(wav_bytes)
+            return
+        if path.startswith("/holo/"):
+            holo_id = path[len("/holo/") :].strip("/")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", holo_id):
+                self.send_error(400, "Invalid hologram ID")
+                return
+            manifest_path = HOLO_DIR / holo_id / "manifest.json"
+            if not manifest_path.is_file():
+                self.send_error(404, "Hologram not found")
+                return
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            safe_manifest = json.dumps(manifest).replace("</", "<\\/")
+            page_bytes = (
+                HOLO_HTML_TEMPLATE
+                .replace("__TITLE__", html.escape(str(manifest.get("title") or "3D Hologram")))
+                .replace("__MANIFEST_JSON__", safe_manifest)
+                .replace("__HOLO_ID__", holo_id)
+                .encode("utf-8")
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page_bytes)
+            return
+
+        if path.startswith("/holo-asset/"):
+            parts = path[len("/holo-asset/") :].strip("/").split("/")
+            if len(parts) != 2:
+                self.send_error(400, "Invalid asset path")
+                return
+            holo_id, filename = parts
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", holo_id) or not re.fullmatch(r"[a-zA-Z0-9._-]+", filename):
+                self.send_error(400, "Invalid asset identifier")
+                return
+            asset_path = (HOLO_DIR / holo_id / filename).resolve()
+            if HOLO_DIR.resolve() not in asset_path.parents or not asset_path.is_file():
+                self.send_error(404, "Asset not found")
+                return
+            data = asset_path.read_bytes()
+            ctype = _HOLO_MIME.get(asset_path.suffix.lower(), "application/octet-stream")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
             return
 
         self.send_error(404, "Not found")
@@ -239,9 +776,9 @@ SCENE_HTML_TEMPLATE = """<!DOCTYPE html>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JARVIS Visual Tutor — __TITLE__</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css" />
-<script src="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
 <style>
   :root {
     --bg: #070b14; --panel: #0f172a; --border: #1e293b;
@@ -444,10 +981,12 @@ function stopAudio() {
   progressBar.style.width = "0%";
 }
 
-function mapCoord(val, minOut, span, fallback) {
+function mapCoord(val, minOut, span, fallback, maxInput) {
   const n = Number(val);
-  if (Number.isFinite(n)) return minOut + (Math.max(0, Math.min(100, n)) / 100) * span;
-  return fallback;
+  if (!Number.isFinite(n)) return fallback;
+  const denom = maxInput > 100 ? maxInput : 100;
+  const norm = Math.max(0, Math.min(1, n / denom));
+  return minOut + norm * span;
 }
 
 function stripMathDelimiters(raw) {
@@ -514,7 +1053,6 @@ function speakStep(step, stepIdx, token) {
 
   player.onerror = () => {
     if (token !== renderToken) return;
-    // Fallback to browser speechSynthesis if local Kokoro endpoint is unavailable
     if (window.speechSynthesis && (step.narration || step.caption)) {
       const u = new SpeechSynthesisUtterance(step.narration || `${step.heading}. ${step.caption}`);
       u.rate = speeds[speedIdx];
@@ -578,10 +1116,13 @@ function renderStep(i) {
   const highlights = new Set(step.highlights || []);
   const posMap = {};
 
+  const maxX = Math.max(100, ...nodes.map((n) => Number(n.x) || 0));
+  const maxY = Math.max(100, ...nodes.map((n) => Number(n.y) || 0));
+
   nodes.forEach((node, nIdx) => {
-    const autoX = nodes.length > 1 ? 120 + (nIdx / (nodes.length - 1)) * 760 : 500;
-    const x = mapCoord(node.x, 100, 800, autoX);
-    const y = mapCoord(node.y, 85, 330, 250);
+    const autoX = nodes.length > 1 ? 140 + (nIdx / (nodes.length - 1)) * 720 : 500;
+    const x = mapCoord(node.x, 120, 760, autoX, maxX);
+    const y = mapCoord(node.y, 90, 320, 250, maxY);
     posMap[node.id] = { x, y, node };
   });
 
@@ -646,7 +1187,7 @@ function renderStep(i) {
         "stroke-width": isHi ? 3.5 : 2, filter: isHi ? "url(#glow)" : ""
       }));
     } else {
-      const w = Math.max(135, Math.min(230, (node.label || "").length * 9 + 38));
+      const w = Math.max(145, Math.min(240, (node.label || "").length * 9 + 38));
       const h = hasSub ? 66 : 46;
       g.appendChild(el("rect", {
         x: -w / 2, y: -h / 2, width: w, height: h,
@@ -667,7 +1208,7 @@ function renderStep(i) {
       const rawSub = node.sublabel.trim();
       const looksLikeMath = /[$\\\\^_]/.test(rawSub);
       if (looksLikeMath && window.katex) {
-        const fo = el("foreignObject", { x: -85, y: 2, width: 170, height: 28 });
+        const fo = el("foreignObject", { x: -90, y: 2, width: 180, height: 28 });
         const div = document.createElement("div");
         div.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
         div.style.cssText =
@@ -752,15 +1293,66 @@ renderStep(0);
 """
 
 
-def _normalize_steps(raw_steps: list[dict]) -> list[dict]:
-    """Normalize minor key variations from local models (e.g. source/target, formula/latex)."""
-    normalized = []
-    for idx, step in enumerate(raw_steps):
+def _build_fallback_pipeline(steps: list[dict], active_idx: int) -> tuple[list[dict], list[dict], list[str]]:
+    """Auto-generate a connected progressive diagram when the LLM leaves nodes empty."""
+    total = len(steps)
+    nodes: list[dict] = []
+    edges: list[dict] = []
+
+    for k, st in enumerate(steps):
+        if total <= 4:
+            x = 50.0 if total == 1 else 14.0 + (k / (total - 1)) * 72.0
+            y = 50.0
+        else:
+            cols = (total + 1) // 2
+            row = 0 if k < cols else 1
+            col = k if row == 0 else k - cols
+            row_count = cols if row == 0 else total - cols
+            x = 50.0 if row_count == 1 else 16.0 + (col / (row_count - 1)) * 68.0
+            y = 28.0 if row == 0 else 72.0
+
+        color = "cyan" if k == active_idx else ("emerald" if k < active_idx else "slate")
+        status = "Active" if k == active_idx else ("Done" if k < active_idx else f"Step {k + 1}")
+        nodes.append({
+            "id": f"stage_{k}",
+            "label": (st["heading"][:24] + "…") if len(st["heading"]) > 25 else st["heading"],
+            "sublabel": status,
+            "x": x,
+            "y": y,
+            "color": color,
+            "shape": "rect",
+        })
+        if k > 0:
+            edges.append({
+                "from": f"stage_{k - 1}",
+                "to": f"stage_{k}",
+                "label": "",
+                "packet": k <= active_idx,
+            })
+
+    return nodes, edges, [f"stage_{active_idx}"]
+
+
+def _normalize_steps(raw_steps: list[StepSpec | dict] | str) -> list[dict]:
+    """Normalize step schemas and guarantee every step has renderable nodes and edges."""
+    if isinstance(raw_steps, str):
+        try:
+            raw_steps = json.loads(raw_steps)
+        except Exception:
+            return []
+    if not isinstance(raw_steps, list):
+        return []
+
+    normalized: list[dict] = []
+    for idx, item in enumerate(raw_steps):
+        step = item.model_dump() if hasattr(item, "model_dump") else item
         if not isinstance(step, dict):
             continue
+
         raw_nodes = step.get("nodes") or []
         nodes = []
-        for n_idx, n in enumerate(raw_nodes):
+        for n_idx, n_item in enumerate(raw_nodes):
+            n = n_item.model_dump() if hasattr(n_item, "model_dump") else n_item
             if not isinstance(n, dict):
                 continue
             nodes.append({
@@ -775,7 +1367,8 @@ def _normalize_steps(raw_steps: list[dict]) -> list[dict]:
 
         raw_edges = step.get("edges") or []
         edges = []
-        for e in raw_edges:
+        for e_item in raw_edges:
+            e = e_item.model_dump() if hasattr(e_item, "model_dump") else e_item
             if not isinstance(e, dict):
                 continue
             src = e.get("from") or e.get("source")
@@ -798,29 +1391,29 @@ def _normalize_steps(raw_steps: list[dict]) -> list[dict]:
             "highlights": [str(h) for h in (step.get("highlights") or [])],
             "duration_ms": int(step.get("duration_ms") or 5500),
         })
+
+    # If any step omitted nodes, inherit prior custom nodes or synthesize a progressive pipeline
+    last_custom_nodes: list[dict] = []
+    last_custom_edges: list[dict] = []
+    for idx, st in enumerate(normalized):
+        if st["nodes"]:
+            last_custom_nodes = st["nodes"]
+            last_custom_edges = st["edges"]
+        elif last_custom_nodes:
+            st["nodes"] = last_custom_nodes
+            st["edges"] = last_custom_edges
+        else:
+            st["nodes"], st["edges"], st["highlights"] = _build_fallback_pipeline(normalized, idx)
+
     return normalized
 
 
-@mcp.tool()
-def animate_concept_scene(
+def _build_and_launch_scene(
     title: str,
-    steps: list[dict],
+    steps: list[StepSpec | dict] | str,
     subtitle: str = "",
 ) -> str:
-    """[TIER 0] Compile a structured storyboard into a voice-synchronized GSAP + KaTeX animation and launch it on screen.
-
-    Args:
-        title: Concept title (e.g. "Scaled Dot-Product Attention").
-        subtitle: Short subtitle explaining the topic.
-        steps: List of 3 to 5 step objects. Each step supports:
-            - heading (str): Step title
-            - caption (str): 1-2 sentence on-screen explanation
-            - narration (str, optional): Natural spoken English for JARVIS to say during this step (pronounce math in words)
-            - latex (str, optional): Pure KaTeX equation WITHOUT $ delimiters
-            - nodes (list[dict]): [{"id": "q", "label": "Query (Q)", "sublabel": "d_k", "x": 20, "y": 30, "color": "cyan", "shape": "rect"}]
-            - edges (list[dict]): [{"from": "q", "to": "dot", "label": "matmul", "packet": True}]
-            - highlights (list[str], optional): Node IDs to highlight in this step
-    """
+    """Core scene compiler callable directly in Python or via the MCP tool wrapper."""
     clean_steps = _normalize_steps(steps)
     if not clean_steps:
         return "FAILED: 'steps' must be a non-empty list of step objects."
@@ -840,7 +1433,6 @@ def animate_concept_scene(
         .replace("__SCENE_ID__", scene_id)
     )
 
-    # Save HTML copy to disk and register in the local synced stage server
     out_path = ANIM_DIR / f"{scene_id}.html"
     out_path.write_text(page_html, encoding="utf-8")
 
@@ -870,9 +1462,19 @@ def animate_concept_scene(
     return (
         f"SUCCESS: {launch_msg} ({stage_url}). "
         f"Loaded {len(clean_steps)} voice-synced steps ({step_summary}). "
-        f"IMPORTANT: Synchronized Kokoro voice narration is now playing directly inside the animation window. "
-        f"Reply with ONLY a brief 1-sentence confirmation (do NOT repeat the step-by-step explanation)."
+        f"IMPORTANT: Synchronized voice narration is now playing directly inside the animation window. "
+        f"Reply with ONLY a brief 1-sentence confirmation."
     )
+
+
+@mcp.tool()
+def animate_concept_scene(
+    title: str,
+    steps: list[StepSpec],
+    subtitle: str = "",
+) -> str:
+    """[TIER 0] Compile a structured storyboard with SVG diagram nodes, arrows, KaTeX math, and voice narration into a live animation window."""
+    return _build_and_launch_scene(title=title, steps=steps, subtitle=subtitle)
 
 
 @mcp.tool()
@@ -882,9 +1484,9 @@ def animate_custom_visual(title: str, body_html: str, script_js: str) -> str:
     doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8" />
 <title>JARVIS Visual — {html.escape(title)}</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css" />
-<script src="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
 <style>
   body {{ margin:0; background:#070b14; color:#e2e8f0; font-family:'Segoe UI',system-ui,sans-serif; padding:18px; }}
   h2 {{ color:#38bdf8; margin:0 0 12px; }}
@@ -931,6 +1533,38 @@ def animate_manim(script_code: str, scene_class: str = "ConceptScene", quality: 
 
     os.startfile(str(videos[0]))
     return f"SUCCESS: Rendered and opened Manim animation: {videos[0]}"
+
+@mcp.tool()
+def show_hologram(asset_path: str, title: str = "3D Hologram") -> str:
+    """[TIER 0] Open an existing .glb/.gltf 3D mesh file or hologram folder ID inside the interactive Three.js Hologram Stage."""
+    candidate = Path(asset_path)
+    if (HOLO_DIR / asset_path / "manifest.json").is_file():
+        holo_id = asset_path
+    elif candidate.is_file() and candidate.suffix.lower() in {".glb", ".gltf"}:
+        holo_id = _slug(title or candidate.stem)
+        dest_dir = HOLO_DIR / holo_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_glb = dest_dir / f"model{candidate.suffix.lower()}"
+        shutil.copy2(candidate, dest_glb)
+        manifest = {
+            "kind": "glb",
+            "title": title or candidate.stem,
+            "subtitle": f"360° Mesh ({candidate.name}) — Press H for Hologram Shader",
+            "glb": dest_glb.name,
+        }
+        (dest_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    else:
+        return f"FAILED: Could not find a valid .glb/.gltf file or hologram ID at '{asset_path}'."
+
+    _ensure_stage_server()
+    holo_url = f"http://127.0.0.1:{STAGE_PORT}/holo/{holo_id}"
+    launch_msg = _open_stage_window(holo_url)
+    return f"SUCCESS: {launch_msg} ({holo_url})."
+
+
+if __name__ == "__main__":
+    _ensure_stage_server()
+    mcp.run(transport="http", host="127.0.0.1", port=8012)
 
 
 if __name__ == "__main__":
